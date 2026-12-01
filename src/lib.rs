@@ -141,6 +141,11 @@ fn stdout_subscriber(
     // once fmt is layered on, the subscriber type is `Layered<_, Registry>` and
     // no `Layer<Registry>` fits it. Order carries no filtering meaning here —
     // every layer now decides for itself.
+    //
+    // An empty `Vec` of layers answers `Interest::never()` for every callsite, and the fmt
+    // layer's per-layer filter does not override that: with no extra layer, nothing was logged.
+    // `None` adds no layer at all.
+    let extra = (!extra.is_empty()).then_some(extra);
     tracing_subscriber::registry().with(extra).with(fmt_layer)
 }
 
@@ -272,6 +277,20 @@ mod tests {
             log_format: LogFormat::Compact,
             otlp: None,
         }
+    }
+
+    /// With no extra layer (no Sentry, no metrics), an `info` event must still reach the stdout
+    /// layer. An empty layer list used to veto every callsite, so services logged nothing.
+    #[test]
+    fn with_no_extra_layer_info_events_are_enabled() {
+        let enabled = tracing::subscriber::with_default(
+            stdout_subscriber(&cfg_at("info"), Vec::new()),
+            || tracing::enabled!(tracing::Level::INFO),
+        );
+        assert!(
+            enabled,
+            "an info event reaches the stdout layer with no extra layers"
+        );
     }
 
     /// The whole reason `init_with` exists. `sqlx` reports every statement's
