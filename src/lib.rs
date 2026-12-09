@@ -33,6 +33,10 @@
 //! # }
 //! ```
 
+mod scrub;
+
+pub use scrub::scrub;
+
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
