@@ -16,34 +16,25 @@ pub fn request_span(request_id: &str, method: &str, path: &str) -> tracing::Span
     tracing::info_span!("request", request_id, method, path = %path)
 }
 
-/// Set tags `request_id` and `tenant_id`, and the user id (nothing else about
-/// the user), on the current Sentry scope.
-///
-/// Call it only inside [`with_request_scope`]: outside one, the current scope
-/// is the worker thread's, and the tags stay on every later event from that
-/// thread, whichever request raises it.
-#[cfg(feature = "errors")]
-pub fn set_request_scope(request_id: &str, tenant_id: Option<&str>, user_id: Option<&str>) {
-    sentry::configure_scope(|scope| apply(scope, request_id, tenant_id, user_id));
-}
-
-/// Without the `errors` feature there is no scope: a no-op, so callers need no
-/// `cfg`.
-#[cfg(not(feature = "errors"))]
-pub fn set_request_scope(_request_id: &str, _tenant_id: Option<&str>, _user_id: Option<&str>) {}
-
-/// Run `fut` on a Sentry hub of its own, forked from the current one, with
-/// [`set_request_scope`]'s tags already set.
+/// Run `fut` with a Sentry scope of its own: tags `request_id` and
+/// `tenant_id`, the user id (nothing else about the user), and the request's
+/// breadcrumbs.
 ///
 /// Sentry's current hub is per thread, and a tokio task moves between worker
-/// threads: a tag set on the thread's hub is seen by whatever task that thread
-/// polls next. The returned future installs its own hub around every poll, so
-/// tags, user and breadcrumbs stay with this request.
+/// threads, so anything put on a thread's hub is seen by whatever task that
+/// thread polls next. The returned future installs a hub of its own around
+/// every poll. That hub starts from an **empty** scope with the current client:
+/// nothing on the worker thread's hub — another request's breadcrumbs, tags
+/// set elsewhere — is carried into this request.
 ///
-/// The hub is forked when this function is *called*, not when the future is
-/// first polled: call it in the request's own task (a middleware), and bind
-/// `sentry::Hub::current()` to any task the request spawns, or that task
-/// reports without the request's tags.
+/// Breadcrumbs (`warn!`) are recorded only inside such a scope. A task the
+/// request spawns runs outside it: its errors are still reported, with no
+/// request's tags and no breadcrumbs, and its warnings are not recorded. To
+/// give it this request's scope, wrap it too:
+/// `tokio::spawn(with_request_scope(id, tenant, user, work))`.
+///
+/// The hub is built when this function is *called*, not when the future is
+/// first polled: call it in the request's own task (a middleware).
 ///
 /// Without the `errors` feature it returns `fut` unchanged.
 pub fn with_request_scope<F: Future>(
@@ -54,10 +45,21 @@ pub fn with_request_scope<F: Future>(
 ) -> impl Future<Output = F::Output> {
     #[cfg(feature = "errors")]
     {
-        use sentry::{Hub, SentryFutureExt};
-        let hub = Hub::new_from_top(Hub::current());
+        use sentry::{Hub, Scope};
+        use std::sync::Arc;
+        let hub = Arc::new(Hub::new(
+            Hub::current().client(),
+            Arc::new(Scope::default()),
+        ));
         hub.configure_scope(|scope| apply(scope, request_id, tenant_id, user_id));
-        fut.bind_hub(hub)
+        async move {
+            let mut fut = std::pin::pin!(fut);
+            std::future::poll_fn(move |cx| {
+                let _in_request = InRequest::enter();
+                Hub::run(Arc::clone(&hub), || fut.as_mut().poll(cx))
+            })
+            .await
+        }
     }
     #[cfg(not(feature = "errors"))]
     {
@@ -74,14 +76,45 @@ fn apply(
     user_id: Option<&str>,
 ) {
     scope.set_tag("request_id", request_id);
-    match tenant_id {
-        Some(tenant_id) => scope.set_tag("tenant_id", tenant_id),
-        None => scope.remove_tag("tenant_id"),
+    if let Some(tenant_id) = tenant_id {
+        scope.set_tag("tenant_id", tenant_id);
     }
     scope.set_user(user_id.map(|id| sentry::User {
         id: Some(id.to_owned()),
         ..Default::default()
     }));
+}
+
+#[cfg(feature = "errors")]
+thread_local! {
+    /// How many request scopes this thread is polling inside, right now.
+    static IN_REQUEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the current thread is polling a [`with_request_scope`] future, so
+/// the current hub is that request's own.
+#[cfg(feature = "errors")]
+pub(crate) fn in_request() -> bool {
+    IN_REQUEST.with(|n| n.get() > 0)
+}
+
+/// Marks this thread as inside a request scope until dropped, panics included.
+#[cfg(feature = "errors")]
+pub(crate) struct InRequest(());
+
+#[cfg(feature = "errors")]
+impl InRequest {
+    pub(crate) fn enter() -> Self {
+        IN_REQUEST.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+#[cfg(feature = "errors")]
+impl Drop for InRequest {
+    fn drop(&mut self) {
+        IN_REQUEST.with(|n| n.set(n.get().saturating_sub(1)));
+    }
 }
 
 #[cfg(all(test, feature = "errors"))]
@@ -127,29 +160,6 @@ mod tests {
             event.message.as_deref(),
             Some("could not mail parent [email]")
         );
-    }
-
-    #[test]
-    fn a_warning_is_a_breadcrumb_not_an_event() {
-        let events = with_captured_events_options(
-            || {
-                tracing::subscriber::with_default(subscriber(), || {
-                    tracing::warn!("slow query for ada@example.com");
-                    tracing::info!("cache miss");
-                    tracing::debug!("not recorded at all");
-                    tracing::error!("then it failed");
-                });
-            },
-            options(),
-        );
-        assert_eq!(events.len(), 1);
-        let crumbs: Vec<&str> = events[0]
-            .breadcrumbs
-            .values
-            .iter()
-            .filter_map(|b| b.message.as_deref())
-            .collect();
-        assert_eq!(crumbs, ["slow query for [email]", "cache miss"]);
     }
 
     #[test]
@@ -207,5 +217,114 @@ mod tests {
                 ("outside", None, None, None),
             ]
         );
+    }
+
+    /// Item 4, the reviewer's scenario on one thread: request A's child task
+    /// logs a warning; request B's error must not carry it, nor anything else
+    /// already on the thread's hub; an unscoped event carries neither's tags.
+    #[test]
+    fn one_requests_breadcrumbs_never_reach_another_requests_event() {
+        let events = with_captured_events_options(
+            || {
+                tracing::subscriber::with_default(subscriber(), || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("runtime");
+                    runtime.block_on(async {
+                        with_request_scope("req-a", Some("tenant-a"), None, async {
+                            tokio::spawn(async { tracing::warn!("marker-a from a's child") })
+                                .await
+                                .expect("child of a");
+                            tracing::warn!("marker-a from a itself");
+                        })
+                        .await;
+                        sentry::add_breadcrumb(sentry::Breadcrumb {
+                            message: Some("marker-thread".into()),
+                            ..Default::default()
+                        });
+                        // Whatever else sits on the thread's hub.
+                        sentry::configure_scope(|scope| {
+                            scope.set_tag("leaked", "from the thread");
+                            scope.set_user(Some(sentry::User {
+                                id: Some("user-leak".into()),
+                                ..Default::default()
+                            }));
+                        });
+                        with_request_scope("req-b", Some("tenant-b"), None, async {
+                            tokio::spawn(async { tracing::error!("b's child failed") })
+                                .await
+                                .expect("child of b");
+                            tracing::error!("b failed");
+                        })
+                        .await;
+                        tracing::error!("unscoped");
+                    });
+                });
+            },
+            options(),
+        );
+        let find = |message: &str| {
+            events
+                .iter()
+                .find(|e| e.message.as_deref() == Some(message))
+                .unwrap_or_else(|| panic!("no event {message:?}"))
+        };
+        let crumbs = |e: &Event<'static>| -> Vec<String> {
+            e.breadcrumbs
+                .values
+                .iter()
+                .filter_map(|b| b.message.clone())
+                .collect()
+        };
+        let b = find("b failed");
+        assert_eq!(tag(b, "request_id"), Some("req-b"));
+        assert_eq!(tag(b, "tenant_id"), Some("tenant-b"));
+        assert!(crumbs(b).is_empty(), "b carried {:?}", crumbs(b));
+        assert!(
+            !b.tags.contains_key("leaked"),
+            "b inherited the thread's tags"
+        );
+        assert!(b.user.is_none(), "b inherited the thread's user");
+        // A task spawned inside a request gets no request's scope at all.
+        let child = find("b's child failed");
+        assert_eq!(tag(child, "request_id"), None);
+        assert_eq!(tag(child, "tenant_id"), None);
+        assert!(
+            crumbs(child).iter().all(|c| !c.contains("marker-a")),
+            "{:?}",
+            crumbs(child)
+        );
+        let unscoped = find("unscoped");
+        assert_eq!(tag(unscoped, "request_id"), None);
+        assert_eq!(tag(unscoped, "tenant_id"), None);
+        assert!(crumbs(unscoped).iter().all(|c| !c.contains("marker-a")));
+    }
+
+    /// Item 7: `warn!` is a breadcrumb, `info!` is not.
+    #[test]
+    fn only_warnings_become_breadcrumbs() {
+        let events = with_captured_events_options(
+            || {
+                tracing::subscriber::with_default(subscriber(), || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("runtime");
+                    runtime.block_on(with_request_scope("req-1", None, None, async {
+                        tracing::info!("cache miss");
+                        tracing::warn!("slow query");
+                        tracing::error!("then it failed");
+                    }));
+                });
+            },
+            options(),
+        );
+        assert_eq!(events.len(), 1);
+        let crumbs: Vec<&str> = events[0]
+            .breadcrumbs
+            .values
+            .iter()
+            .filter_map(|b| b.message.as_deref())
+            .collect();
+        assert_eq!(crumbs, ["slow query"]);
     }
 }

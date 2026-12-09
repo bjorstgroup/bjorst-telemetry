@@ -4,11 +4,14 @@
 //! every client this module builds, and there is no option to turn it off.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
-use sentry::protocol::{Breadcrumb, Context, Event, Map, Request, Stacktrace, User, Value};
+use sentry::protocol::{
+    Breadcrumb, Context, DebugMeta, Event, Frame, Map, Request, Stacktrace, User, Value,
+};
 use sentry::ClientOptions;
 use tracing::Level;
 use tracing_subscriber::filter::{filter_fn, LevelFilter};
@@ -16,50 +19,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 use crate::scrub::scrub;
-
-/// Where and how to report errors. Read `dsn` from `SENTRY_DSN` and
-/// `environment` from `SENTRY_ENVIRONMENT` in the service.
-#[derive(Clone)]
-pub struct ErrorsConfig {
-    /// `https://<key>@<host>/<project>`. `None` or blank: nothing is started,
-    /// nothing is sent, and no panic hook is installed.
-    pub dsn: Option<String>,
-    /// Sent with every event. Blank: the SDK's own default (`SENTRY_ENVIRONMENT`,
-    /// else `production`/`development` by build profile).
-    pub environment: String,
-    /// Sent with every event. `None`: `SENTRY_RELEASE`, if set.
-    pub release: Option<String>,
-    /// Fraction of events kept, clamped to `0.0..=1.0`. Default `1.0`.
-    pub sample_rate: f32,
-    /// Events past this many in one wall-clock minute are dropped until the
-    /// minute rolls over. Breadcrumbs are not counted. Default 60; 0 sends none.
-    pub max_events_per_minute: u32,
-}
-
-impl Default for ErrorsConfig {
-    fn default() -> Self {
-        Self {
-            dsn: None,
-            environment: String::new(),
-            release: None,
-            sample_rate: 1.0,
-            max_events_per_minute: 60,
-        }
-    }
-}
-
-/// The DSN carries the project key, so `Debug` says only whether one is set.
-impl std::fmt::Debug for ErrorsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ErrorsConfig")
-            .field("dsn", &self.dsn.as_ref().map(|_| "[set]"))
-            .field("environment", &self.environment)
-            .field("release", &self.release)
-            .field("sample_rate", &self.sample_rate)
-            .field("max_events_per_minute", &self.max_events_per_minute)
-            .finish()
-    }
-}
+use crate::ErrorsConfig;
 
 /// The outcome of [`start`]: a running client, or why there is none.
 pub(crate) enum Started {
@@ -70,11 +30,8 @@ pub(crate) enum Started {
 
 /// Start the client when `cfg` names a usable DSN. Never reads `SENTRY_DSN`
 /// itself: `sentry::init` would, so it is not called without one.
-pub(crate) fn start(cfg: Option<&ErrorsConfig>) -> Started {
-    let Some(cfg) = cfg else {
-        return Started::Off;
-    };
-    let Some(dsn) = cfg.dsn.as_deref().map(str::trim).filter(|d| !d.is_empty()) else {
+pub(crate) fn start(cfg: &ErrorsConfig) -> Started {
+    let Some(dsn) = cfg.dsn() else {
         return Started::Off;
     };
     let Ok(dsn) = dsn.parse() else {
@@ -97,6 +54,8 @@ fn unix_minute() -> u64 {
 /// the captured-events client.
 fn client_options(cfg: &ErrorsConfig, clock: fn() -> u64) -> ClientOptions {
     let cap = RateCap::new(cfg.max_events_per_minute);
+    let policy = Arc::new(Policy::new(&cfg.allowed_fields));
+    let crumb_policy = Arc::clone(&policy);
     let sample_rate = if cfg.sample_rate.is_nan() {
         1.0
     } else {
@@ -107,8 +66,16 @@ fn client_options(cfg: &ErrorsConfig, clock: fn() -> u64) -> ClientOptions {
         .sample_rate(sample_rate)
         .shutdown_timeout(Duration::from_secs(2))
         .maybe_release(cfg.release.clone())
-        .before_send(move |event| cap.admit(clock()).then(|| scrub_event(event)))
-        .before_breadcrumb(|crumb| Some(scrub_breadcrumb(crumb)));
+        // The cap runs here, before the SDK samples: sampled-out events count.
+        // A panic is always reported.
+        .before_send(move |event| {
+            (is_panic(&event) || cap.admit(clock())).then(|| scrub_event(event, &policy))
+        })
+        // Only inside `with_request_scope`: anywhere else the current hub is a
+        // worker thread's, shared by every request that thread runs next.
+        .before_breadcrumb(move |crumb| {
+            crate::request::in_request().then(|| scrub_breadcrumb(crumb, &crumb_policy))
+        });
     // Traces sampling is left `Disabled` rather than set to 0.0: an explicit
     // fixed rate still honours an upstream `sentry-trace: …-1` header and would
     // send that transaction. Traces go over OTLP.
@@ -118,18 +85,28 @@ fn client_options(cfg: &ErrorsConfig, clock: fn() -> u64) -> ClientOptions {
     options
 }
 
-/// `warn!` and `info!` become breadcrumbs on the current hub's scope.
+fn is_panic(event: &Event<'static>) -> bool {
+    event
+        .exception
+        .values
+        .iter()
+        .any(|e| e.mechanism.as_ref().is_some_and(|m| m.ty == "panic"))
+}
+
+/// `warn!` becomes a breadcrumb on the current hub's scope (kept only inside
+/// a request scope, see [`client_options`]).
 ///
 /// Two layers, not one `and_then` pair: per-layer filters inside an
-/// `and_then` pair stopped the breadcrumb layer seeing anything (tested).
-/// No span layer is installed, so no transactions are created.
+/// `and_then` pair stopped the breadcrumb layer seeing anything (tested). The
+/// level hint keeps `debug!`/`trace!` callsites statically disabled when the
+/// env filter disables them. No span layer: no transactions are created.
 pub(crate) fn breadcrumb_layer<S>() -> impl Layer<S> + Send + Sync
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
-    BreadcrumbLayer::new().with_filter(filter_fn(|m| {
-        matches!(*m.level(), Level::WARN | Level::INFO)
-    }))
+    BreadcrumbLayer::new().with_filter(
+        filter_fn(|m| *m.level() == Level::WARN).with_max_level_hint(LevelFilter::WARN),
+    )
 }
 
 /// `error!` becomes an event on the current hub.
@@ -157,7 +134,9 @@ impl RateCap {
 
     fn admit(&self, minute: u64) -> bool {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        if window.0 != minute {
+        // Only a later minute opens a new window: a clock stepped back counts
+        // against the current one.
+        if minute > window.0 {
             *window = (minute, 0);
         }
         if window.1 >= self.limit {
@@ -168,7 +147,61 @@ impl RateCap {
     }
 }
 
+/// Field keys whose values an error report may carry by default. See
+/// [`ErrorsConfig::allowed_fields`](crate::ErrorsConfig::allowed_fields).
+pub(crate) const DEFAULT_ALLOWED_FIELDS: [&str; 28] = [
+    "request_id",
+    "tenant_id",
+    "user_id",
+    "method",
+    "path",
+    "route",
+    "status",
+    "status_code",
+    "code",
+    "kind",
+    "error_kind",
+    "queue",
+    "job",
+    "job_id",
+    "attempt",
+    "attempts",
+    "count",
+    "duration_ms",
+    "elapsed_ms",
+    "latency_ms",
+    "target",
+    "module",
+    "module_path",
+    "file",
+    "line",
+    "version",
+    "release",
+    "environment",
+];
+
 const FILTERED: &str = "[filtered]";
+
+/// Field keys whose values may leave the process: [`DEFAULT_ALLOWED_FIELDS`]
+/// plus [`ErrorsConfig::allowed_fields`], never a sensitive name.
+struct Policy {
+    allowed: HashSet<String>,
+}
+
+impl Policy {
+    fn new(extra: &[String]) -> Self {
+        let allowed = DEFAULT_ALLOWED_FIELDS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .chain(extra.iter().map(|k| k.to_ascii_lowercase()))
+            .collect();
+        Self { allowed }
+    }
+
+    fn allows(&self, key: &str) -> bool {
+        !is_sensitive_name(key) && self.allowed.contains(&key.to_ascii_lowercase())
+    }
+}
 
 /// Header and field names whose value is a credential, a session or an IP
 /// address. Matched case-insensitively, with `_` read as `-`.
@@ -184,7 +217,7 @@ fn is_sensitive_name(name: &str) -> bool {
         "session",
         "credential",
     ];
-    const EXACT: [&str; 8] = [
+    const EXACT: [&str; 9] = [
         "x-forwarded-for",
         "forwarded",
         "x-real-ip",
@@ -193,6 +226,7 @@ fn is_sensitive_name(name: &str) -> bool {
         "cf-connecting-ip",
         "referer",
         "referrer",
+        "sid",
     ];
     let name = name.to_ascii_lowercase().replace('_', "-");
     CONTAINS.iter().any(|part| name.contains(part)) || EXACT.contains(&name.as_str())
@@ -210,30 +244,45 @@ fn scrub_opt(s: &mut Option<String>) {
     }
 }
 
+/// For values without a key (log-entry parameters): text is scrubbed.
 fn scrub_value(value: &mut Value) {
     match value {
         Value::String(s) => scrub_string(s),
         Value::Array(items) => items.iter_mut().for_each(scrub_value),
-        Value::Object(map) => {
-            for (key, value) in map.iter_mut() {
-                if is_sensitive_name(key) {
-                    *value = Value::String(FILTERED.into());
-                } else {
-                    scrub_value(value);
-                }
-            }
-        }
+        Value::Object(map) => map.values_mut().for_each(scrub_value),
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
-fn scrub_map(map: &mut Map<String, Value>) {
-    for (key, value) in map.iter_mut() {
-        if is_sensitive_name(key) {
-            *value = Value::String(FILTERED.into());
-        } else {
-            scrub_value(value);
+/// A field value leaves only under an allowed key. Booleans, and numbers of
+/// fewer than ten digits, leave under any non-sensitive key; a kept string is
+/// still scrubbed; an object's keys are judged one by one.
+fn filter_field(key: &str, value: &mut Value, policy: &Policy) {
+    if is_sensitive_name(key) {
+        *value = Value::String(FILTERED.into());
+        return;
+    }
+    match value {
+        Value::Null | Value::Bool(_) => {}
+        Value::Number(n) => {
+            if n.to_string().bytes().filter(u8::is_ascii_digit).count() >= 10 {
+                *value = Value::String(FILTERED.into());
+            }
         }
+        _ if !policy.allows(key) => *value = Value::String(FILTERED.into()),
+        Value::String(s) => scrub_string(s),
+        Value::Array(items) => items.iter_mut().for_each(|v| filter_field(key, v, policy)),
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                filter_field(key, value, policy);
+            }
+        }
+    }
+}
+
+fn filter_fields(map: &mut Map<String, Value>, policy: &Policy) {
+    for (key, value) in map.iter_mut() {
+        filter_field(key, value, policy);
     }
 }
 
@@ -242,13 +291,59 @@ fn scrub_headers(headers: &mut Map<String, String>) {
     headers.values_mut().for_each(scrub_string);
 }
 
-fn drop_vars(stacktrace: &mut Option<Stacktrace>) {
-    if let Some(stacktrace) = stacktrace {
-        stacktrace.frames.iter_mut().for_each(|f| f.vars.clear());
+/// Locals and source lines go; names and paths are scrubbed, which also turns
+/// a home directory (`/Users/<name>/`) into `~/`.
+fn scrub_frame(frame: &mut Frame) {
+    frame.vars.clear();
+    frame.pre_context.clear();
+    frame.context_line = None;
+    frame.post_context.clear();
+    for field in [
+        &mut frame.function,
+        &mut frame.symbol,
+        &mut frame.module,
+        &mut frame.package,
+        &mut frame.filename,
+        &mut frame.abs_path,
+    ] {
+        scrub_opt(field);
     }
 }
 
-/// Keeps the method, the URL path (scrubbed) and the non-sensitive headers.
+fn scrub_stacktrace(stacktrace: &mut Option<Stacktrace>) {
+    if let Some(stacktrace) = stacktrace {
+        stacktrace.frames.iter_mut().for_each(scrub_frame);
+    }
+}
+
+/// `%XX` decoded, as lossy UTF-8. Borrowed when there is nothing to decode.
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Keeps the method, the URL path (checked decoded, scrubbed) and the
+/// non-sensitive headers.
 fn scrub_request(request: &mut Request) {
     request.cookies = None;
     request.query_string = None;
@@ -261,90 +356,128 @@ fn scrub_request(request: &mut Request) {
         // Errors only for URLs that cannot carry credentials at all.
         let _ = url.set_username("");
         let _ = url.set_password(None);
-        if let Cow::Owned(path) = scrub(url.path()) {
+        let decoded = percent_decode(url.path()).into_owned();
+        if let Cow::Owned(path) = scrub(&decoded) {
             url.set_path(&path);
         }
     }
 }
 
-fn scrub_context(context: &mut Context) {
+fn scrub_context(context: &mut Context, policy: &Policy) {
     match context {
-        Context::Other(map) => scrub_map(map),
-        Context::Trace(trace) => scrub_map(&mut trace.data),
+        Context::Other(map) => filter_fields(map, policy),
+        Context::Trace(trace) => {
+            scrub_opt(&mut trace.op);
+            scrub_opt(&mut trace.description);
+            filter_fields(&mut trace.data, policy);
+        }
         Context::Response(response) => {
             response.cookies = None;
             response.data = None;
             scrub_headers(&mut response.headers);
         }
         Context::Otel(otel) => {
-            scrub_map(&mut otel.attributes);
-            scrub_map(&mut otel.resource);
-            scrub_map(&mut otel.other);
+            filter_fields(&mut otel.attributes, policy);
+            filter_fields(&mut otel.resource, policy);
+            filter_fields(&mut otel.other, policy);
         }
-        Context::Device(c) => scrub_map(&mut c.other),
-        Context::Os(c) => scrub_map(&mut c.other),
-        Context::Runtime(c) => scrub_map(&mut c.other),
-        Context::App(c) => scrub_map(&mut c.other),
-        Context::Browser(c) => scrub_map(&mut c.other),
-        Context::Gpu(c) => scrub_map(&mut c.other),
+        // A device name is often a person's ("Ada's MacBook").
+        Context::Device(c) => {
+            c.name = None;
+            filter_fields(&mut c.other, policy);
+        }
+        // Machine facts (OS, runtime, app build, browser, GPU) are kept.
+        Context::Os(c) => filter_fields(&mut c.other, policy),
+        Context::Runtime(c) => filter_fields(&mut c.other, policy),
+        Context::App(c) => filter_fields(&mut c.other, policy),
+        Context::Browser(c) => filter_fields(&mut c.other, policy),
+        Context::Gpu(c) => filter_fields(&mut c.other, policy),
         // `Context` is non-exhaustive: a kind added later carries no
         // free-text this scrubber knows about, so it is dropped, not sent.
         _ => *context = Context::Other(Map::new()),
     }
 }
 
-fn scrub_breadcrumb(mut crumb: Breadcrumb) -> Breadcrumb {
+fn scrub_breadcrumb(mut crumb: Breadcrumb, policy: &Policy) -> Breadcrumb {
+    scrub_string(&mut crumb.ty);
+    scrub_opt(&mut crumb.category);
     scrub_opt(&mut crumb.message);
-    scrub_map(&mut crumb.data);
+    filter_fields(&mut crumb.data, policy);
     crumb
 }
 
-/// The `before_send` scrubber. See the crate README for what is kept.
-fn scrub_event(mut event: Event<'static>) -> Event<'static> {
-    if let Some(request) = event.request.as_mut() {
-        scrub_request(request);
-    }
-    event.user = event.user.take().and_then(|user| user.id).map(|id| User {
-        id: Some(scrub(&id).into_owned()),
-        ..Default::default()
-    });
-    event.server_name = None;
-
-    scrub_opt(&mut event.message);
-    scrub_opt(&mut event.transaction);
+/// The `before_send` scrubber: every field of `Event` (sentry 0.49.6), in
+/// declaration order. See the crate README for what is kept.
+fn scrub_event(mut event: Event<'static>, policy: &Policy) -> Event<'static> {
+    // event_id, level: not text.
+    event.fingerprint = event
+        .fingerprint
+        .iter()
+        .map(|part| Cow::Owned(scrub(part).into_owned()))
+        .collect::<Vec<_>>()
+        .into();
     scrub_opt(&mut event.culprit);
+    scrub_opt(&mut event.transaction);
+    scrub_opt(&mut event.message);
     if let Some(entry) = event.logentry.as_mut() {
         scrub_string(&mut entry.message);
         entry.params.iter_mut().for_each(scrub_value);
     }
-    for exception in &mut event.exception.values {
-        scrub_opt(&mut exception.value);
-        if let Some(mechanism) = exception.mechanism.as_mut() {
-            scrub_opt(&mut mechanism.description);
-            scrub_map(&mut mechanism.data);
-        }
-        drop_vars(&mut exception.stacktrace);
-        drop_vars(&mut exception.raw_stacktrace);
+    scrub_opt(&mut event.logger);
+    event.modules.values_mut().for_each(scrub_string);
+    // platform, timestamp: SDK constants. release, dist, environment: the
+    // operator's configuration.
+    event.server_name = None;
+    event.user = event.user.take().and_then(|user| user.id).map(|id| User {
+        id: Some(scrub(&id).into_owned()),
+        ..Default::default()
+    });
+    if let Some(request) = event.request.as_mut() {
+        scrub_request(request);
     }
-    drop_vars(&mut event.stacktrace);
-    for thread in &mut event.threads.values {
-        drop_vars(&mut thread.stacktrace);
-        drop_vars(&mut thread.raw_stacktrace);
-    }
-    // Already scrubbed on the way into the scope; a breadcrumb put there
-    // directly would not have been.
+    event
+        .contexts
+        .values_mut()
+        .for_each(|c| scrub_context(c, policy));
+    // Already scrubbed on the way into the scope; a breadcrumb put on the
+    // event directly would not have been.
     let breadcrumbs = std::mem::take(&mut event.breadcrumbs.values);
-    event.breadcrumbs.values = breadcrumbs.into_iter().map(scrub_breadcrumb).collect();
-
-    scrub_map(&mut event.extra);
-    for (key, value) in event.tags.iter_mut() {
-        if is_sensitive_name(key) {
-            *value = FILTERED.into();
-        } else {
-            scrub_string(value);
+    event.breadcrumbs.values = breadcrumbs
+        .into_iter()
+        .map(|b| scrub_breadcrumb(b, policy))
+        .collect();
+    for exception in &mut event.exception.values {
+        scrub_string(&mut exception.ty);
+        scrub_opt(&mut exception.value);
+        scrub_opt(&mut exception.module);
+        scrub_stacktrace(&mut exception.stacktrace);
+        scrub_stacktrace(&mut exception.raw_stacktrace);
+        if let Some(mechanism) = exception.mechanism.as_mut() {
+            scrub_string(&mut mechanism.ty);
+            scrub_opt(&mut mechanism.description);
+            mechanism.help_link = None;
+            filter_fields(&mut mechanism.data, policy);
+            // meta: errno and signal numbers.
         }
     }
-    event.contexts.values_mut().for_each(scrub_context);
+    scrub_stacktrace(&mut event.stacktrace);
+    event.template = None;
+    for thread in &mut event.threads.values {
+        scrub_opt(&mut thread.name);
+        scrub_stacktrace(&mut thread.stacktrace);
+        scrub_stacktrace(&mut thread.raw_stacktrace);
+    }
+    for (key, value) in event.tags.iter_mut() {
+        if policy.allows(key) {
+            scrub_string(value);
+        } else {
+            *value = FILTERED.into();
+        }
+    }
+    filter_fields(&mut event.extra, policy);
+    // Debug images name files on the build machine; nothing here symbolicates.
+    event.debug_meta = Cow::Owned(DebugMeta::default());
+    // sdk: the SDK's name, version and integrations.
     event
 }
 
@@ -370,6 +503,7 @@ pub(crate) mod tests_support {
 mod tests {
     use super::tests_support::options as test_options;
     use super::*;
+    use crate::request::InRequest;
     use sentry::protocol::{Exception, Frame, LogEntry, Mechanism, Url};
     use sentry::test::with_captured_events_options;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -486,6 +620,7 @@ mod tests {
     fn captured(event: Event<'static>) -> Event<'static> {
         let mut events = with_captured_events_options(
             || {
+                let _in_request = InRequest::enter();
                 sentry::add_breadcrumb(dirty_breadcrumb());
                 sentry::capture_event(event);
             },
@@ -504,7 +639,7 @@ mod tests {
         assert_eq!(entry.params, vec![Value::String("[email]".into())]);
         assert_eq!(
             event.message.as_deref(),
-            Some("pupil [email] sent [token] with [token] from [phone]")
+            Some("pupil [email] sent [token] with Bearer [token] from [phone]")
         );
     }
 
@@ -558,22 +693,55 @@ mod tests {
     }
 
     #[test]
-    fn extra_tags_and_contexts_are_scrubbed() {
+    fn extra_tags_and_contexts_keep_only_allowed_keys() {
         let event = captured(dirty_event());
-        assert_eq!(
-            event.extra["note"],
-            Value::String(scrub(&dirty_text()).into())
-        );
+        assert_eq!(event.extra["note"], Value::String(FILTERED.into()));
         assert_eq!(event.extra["session_id"], Value::String(FILTERED.into()));
-        assert_eq!(event.tags["contact"], "[email]");
+        assert_eq!(event.tags["contact"], FILTERED);
         assert_eq!(event.tags["route"], "/pupils/:id");
         let Context::Other(fields) = &event.contexts["Rust Tracing Fields"] else {
             panic!("context kind changed");
         };
-        let Value::Array(detail) = &fields["detail"] else {
-            panic!("detail kind changed");
+        assert_eq!(fields["detail"], Value::String(FILTERED.into()));
+    }
+
+    /// Item 1: the allowlist is extended by config, never past a sensitive key.
+    #[test]
+    fn configured_fields_extend_the_allowlist_but_not_past_secrets() {
+        let cfg = ErrorsConfig {
+            allowed_fields: vec!["Grade".into(), "password".into()],
+            ..Default::default()
         };
-        assert_clean(detail[0].as_str().expect("string"));
+        let events = with_captured_events_options(
+            || {
+                sentry::capture_event(Event {
+                    extra: Map::from([
+                        ("grade".to_owned(), "JSS2 ada@x.ng".into()),
+                        ("password".to_owned(), "hunter2".into()),
+                        ("name".to_owned(), "Ada Obi".into()),
+                    ]),
+                    ..Default::default()
+                });
+            },
+            client_options(&cfg, || 0),
+        );
+        let extra = &events[0].extra;
+        assert_eq!(extra["grade"], Value::from("JSS2 [email]"));
+        assert_eq!(extra["password"], Value::from(FILTERED));
+        assert_eq!(extra["name"], Value::from(FILTERED));
+    }
+
+    /// Item 8: `before_breadcrumb` itself, not only `before_send` behind it.
+    #[test]
+    fn the_breadcrumb_hook_scrubs_and_keeps_only_request_breadcrumbs() {
+        let options = test_options();
+        let hook = options.before_breadcrumb.as_ref().expect("hook");
+        assert!(hook(dirty_breadcrumb()).is_none(), "kept outside a request");
+        let _in_request = InRequest::enter();
+        let crumb = hook(dirty_breadcrumb()).expect("kept inside a request");
+        assert_clean(crumb.message.as_deref().expect("message"));
+        assert_eq!(crumb.data["detail"], Value::String(FILTERED.into()));
+        assert_eq!(crumb.data["api_key"], Value::String(FILTERED.into()));
     }
 
     #[test]
@@ -583,7 +751,7 @@ mod tests {
         assert_eq!(event.breadcrumbs.values.len(), 2);
         for crumb in &event.breadcrumbs.values {
             assert_clean(crumb.message.as_deref().expect("message"));
-            assert_clean(crumb.data["detail"].as_str().expect("string"));
+            assert_eq!(crumb.data["detail"], Value::String(FILTERED.into()));
             assert_eq!(crumb.data["api_key"], Value::String(FILTERED.into()));
         }
     }
@@ -653,9 +821,8 @@ mod tests {
                 dsn,
                 ..Default::default()
             };
-            assert!(matches!(start(Some(&cfg)), Started::Off));
+            assert!(matches!(start(&cfg), Started::Off));
         }
-        assert!(matches!(start(None), Started::Off));
         assert!(sentry::Hub::current().client().is_none());
     }
 
@@ -665,7 +832,7 @@ mod tests {
             dsn: Some("not a dsn".into()),
             ..Default::default()
         };
-        assert!(matches!(start(Some(&cfg)), Started::InvalidDsn));
+        assert!(matches!(start(&cfg), Started::InvalidDsn));
         assert!(sentry::Hub::current().client().is_none());
     }
 
@@ -676,5 +843,228 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{cfg:?}").contains("secretkey"));
+    }
+
+    fn json(event: &Event<'static>) -> String {
+        sentry::protocol::value::to_value(event)
+            .expect("event serialises")
+            .to_string()
+    }
+
+    /// Item 1: a field value leaves only under an allowlisted key.
+    #[test]
+    fn field_values_leave_only_under_allowlisted_keys() {
+        let event = captured(Event {
+            message: Some("lookup failed".into()),
+            extra: Map::from([
+                ("name".to_owned(), "Ada Obi".into()),
+                ("count".to_owned(), 3.into()),
+            ]),
+            breadcrumbs: vec![Breadcrumb {
+                data: Map::from([
+                    ("name".to_owned(), "Ada Obi".into()),
+                    ("route".to_owned(), "/pupils/:id".into()),
+                ]),
+                ..Default::default()
+            }]
+            .into(),
+            contexts: Map::from([
+                (
+                    "Rust Tracing Fields".to_owned(),
+                    Context::Other(Map::from([
+                        (
+                            "pupil".to_owned(),
+                            r#"Pupil { name: "Ada Obi", dob: 2015-03-02 }"#.into(),
+                        ),
+                        ("request_id".to_owned(), "r-1".into()),
+                        ("big".to_owned(), 12_345_678_901_u64.into()),
+                        ("ok".to_owned(), true.into()),
+                    ])),
+                ),
+                (
+                    "custom".to_owned(),
+                    Context::Other(Map::from([("guardian".to_owned(), "Ada Obi".into())])),
+                ),
+            ]),
+            ..Default::default()
+        });
+        let sent = json(&event);
+        for leaked in ["Ada Obi", "2015-03-02", "12345678901"] {
+            assert!(!sent.contains(leaked), "{leaked:?} was sent: {sent}");
+        }
+        assert_eq!(event.extra["count"], Value::from(3));
+        let Context::Other(fields) = &event.contexts["Rust Tracing Fields"] else {
+            panic!("context kind changed");
+        };
+        assert_eq!(fields["request_id"], Value::from("r-1"));
+        assert_eq!(fields["ok"], Value::from(true));
+        let kept_route = event
+            .breadcrumbs
+            .values
+            .iter()
+            .any(|b| b.data.get("route") == Some(&Value::from("/pupils/:id")));
+        assert!(kept_route);
+    }
+
+    /// Item 2: a percent-encoded address in the request path.
+    #[test]
+    fn an_encoded_email_in_the_request_path_is_scrubbed() {
+        let mut request = Request {
+            url: Some(Url::parse("https://x.example/by-email/ada%40x.ng/edit").expect("url")),
+            ..Default::default()
+        };
+        scrub_request(&mut request);
+        let path = request.url.as_ref().map(Url::path).unwrap_or_default();
+        assert!(!path.contains("ada"), "path still carries it: {path}");
+    }
+
+    /// Item 3: every string the event carries, and home directories in paths.
+    #[test]
+    fn every_string_on_the_event_is_scrubbed_and_home_dirs_are_hidden() {
+        use sentry::protocol::{DeviceContext, TemplateInfo, Thread, TraceContext};
+        let marker = "ada@x.ng";
+        let frame = Frame {
+            function: Some(format!("handler {marker}")),
+            module: Some(marker.into()),
+            filename: Some("/home/ada/src/app/main.rs".into()),
+            abs_path: Some("/Users/ada.obi/src/app/main.rs".into()),
+            package: Some(r"C:\Users\Ada\app.exe".into()),
+            pre_context: vec![marker.into()],
+            context_line: Some(marker.into()),
+            post_context: vec![marker.into()],
+            ..Default::default()
+        };
+        let event = captured(Event {
+            fingerprint: Cow::Owned(vec![Cow::Owned(marker.to_owned())]),
+            logger: Some(marker.into()),
+            modules: Map::from([("app".to_owned(), marker.to_owned())]),
+            exception: vec![Exception {
+                ty: marker.into(),
+                module: Some(marker.into()),
+                mechanism: Some(Mechanism {
+                    ty: marker.into(),
+                    help_link: Some(
+                        Url::parse("https://x.example/help?u=ada%40x.ng").expect("url"),
+                    ),
+                    data: Map::from([("who".to_owned(), marker.into())]),
+                    ..Default::default()
+                }),
+                stacktrace: Some(Stacktrace {
+                    frames: vec![frame.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+            .into(),
+            threads: vec![Thread {
+                name: Some(marker.into()),
+                stacktrace: Some(Stacktrace {
+                    frames: vec![frame],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+            .into(),
+            template: Some(TemplateInfo {
+                filename: Some("/home/ada/t.html".into()),
+                context_line: Some(marker.into()),
+                ..Default::default()
+            }),
+            breadcrumbs: vec![Breadcrumb {
+                ty: marker.into(),
+                category: Some(marker.into()),
+                ..Default::default()
+            }]
+            .into(),
+            contexts: Map::from([
+                (
+                    "device".to_owned(),
+                    Context::Device(Box::new(DeviceContext {
+                        name: Some("Ada's MacBook".into()),
+                        ..Default::default()
+                    })),
+                ),
+                (
+                    "trace".to_owned(),
+                    Context::Trace(Box::new(TraceContext {
+                        description: Some(format!("GET /pupils?email={marker}")),
+                        ..Default::default()
+                    })),
+                ),
+            ]),
+            ..Default::default()
+        });
+        let sent = json(&event);
+        for leaked in [
+            marker,
+            "ada%40x.ng",
+            "/home/ada",
+            "/Users/ada",
+            r"Users\\Ada",
+            "Ada's MacBook",
+        ] {
+            assert!(!sent.contains(leaked), "{leaked:?} was sent: {sent}");
+        }
+        let frame = &event.exception.values[0]
+            .stacktrace
+            .as_ref()
+            .expect("frames")
+            .frames[0];
+        assert_eq!(frame.abs_path.as_deref(), Some("~/src/app/main.rs"));
+        assert_eq!(frame.filename.as_deref(), Some("~/src/app/main.rs"));
+        assert_eq!(frame.package.as_deref(), Some("~/app.exe"));
+    }
+
+    /// Item 8: a panic is always reported, whatever the cap says.
+    #[test]
+    fn a_panic_is_exempt_from_the_cap() {
+        let cfg = ErrorsConfig {
+            max_events_per_minute: 1,
+            ..Default::default()
+        };
+        let panic_event = || Event {
+            exception: vec![Exception {
+                ty: "panic".into(),
+                mechanism: Some(Mechanism {
+                    ty: "panic".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let events = with_captured_events_options(
+            || {
+                sentry::capture_message("uses the minute's one slot", sentry::Level::Error);
+                sentry::capture_message("dropped", sentry::Level::Error);
+                sentry::capture_event(panic_event());
+            },
+            client_options(&cfg, || 7),
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].exception.values[0].ty, "panic");
+    }
+
+    static BACKWARDS: AtomicU64 = AtomicU64::new(0);
+
+    /// Item 8: a clock stepping back does not reopen the window.
+    #[test]
+    fn a_clock_going_backwards_does_not_reset_the_window() {
+        let cfg = ErrorsConfig {
+            max_events_per_minute: 2,
+            ..Default::default()
+        };
+        let events = with_captured_events_options(
+            || {
+                BACKWARDS.store(10, Ordering::SeqCst);
+                sentry::capture_message("one", sentry::Level::Error);
+                sentry::capture_message("two", sentry::Level::Error);
+                BACKWARDS.store(9, Ordering::SeqCst);
+                sentry::capture_message("after the step back", sentry::Level::Error);
+            },
+            client_options(&cfg, || BACKWARDS.load(Ordering::SeqCst)),
+        );
+        assert_eq!(events.len(), 2);
     }
 }

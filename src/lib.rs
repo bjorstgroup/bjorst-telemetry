@@ -9,10 +9,10 @@
 //! documentation for why the caller's `env_filter` cannot be allowed to reach
 //! them.
 //!
-//! With the `errors` feature, `TelemetryConfig::errors` also starts error
-//! reporting to a Sentry-protocol host, every event and breadcrumb scrubbed of
-//! personal data first. [`scrub`], [`request_span`] and the request-scope
-//! helpers need no feature.
+//! [`init_with_errors`] also starts error reporting to a Sentry-protocol host
+//! when built with the `errors` feature, every event and breadcrumb scrubbed
+//! of personal data first. [`scrub`], [`request_span`] and
+//! [`with_request_scope`] need no feature.
 //!
 //! The crate is intentionally backend-agnostic. Axiom is just an OTLP endpoint
 //! plus two headers, so callers that target Axiom pass the endpoint and headers
@@ -33,8 +33,6 @@
 //!             ("X-Axiom-Dataset".into(), "my-dataset".into()),
 //!         ],
 //!     }),
-//! #   #[cfg(feature = "errors")]
-//! #   errors: None,
 //! });
 //! // ... run the server; `_guard` flushes spans on drop.
 //! # }
@@ -45,9 +43,7 @@ mod errors;
 mod request;
 mod scrub;
 
-#[cfg(feature = "errors")]
-pub use errors::ErrorsConfig;
-pub use request::{request_span, set_request_scope, with_request_scope};
+pub use request::{request_span, with_request_scope};
 pub use scrub::scrub;
 
 use opentelemetry::trace::TracerProvider as _;
@@ -102,11 +98,74 @@ pub struct TelemetryConfig {
     /// When `Some`, spans are also exported over OTLP. When `None`, only the
     /// stdout layer is installed.
     pub otlp: Option<OtlpConfig>,
-    /// When `Some` with a DSN, errors are reported and panics captured; see
-    /// [`ErrorsConfig`]. Present only with the `errors` feature, so callers
-    /// without it compile unchanged.
-    #[cfg(feature = "errors")]
-    pub errors: Option<ErrorsConfig>,
+}
+
+/// Error reporting for [`init_with_errors`]. A plain value, defined with or
+/// without the `errors` feature, so a service builds it the same way either
+/// way. Read `dsn` from `SENTRY_DSN` and `environment` from
+/// `SENTRY_ENVIRONMENT` in the service.
+#[derive(Clone)]
+pub struct ErrorsConfig {
+    /// `https://<key>@<host>/<project>`. `None` or blank: nothing is started,
+    /// nothing is sent, and no panic hook is installed.
+    pub dsn: Option<String>,
+    /// Sent with every event. Blank: the SDK's own default (`SENTRY_ENVIRONMENT`,
+    /// else `production`/`development` by build profile).
+    pub environment: String,
+    /// Sent with every event. `None`: `SENTRY_RELEASE`, if set.
+    pub release: Option<String>,
+    /// Fraction of events kept, clamped to `0.0..=1.0`. Default `1.0`.
+    pub sample_rate: f32,
+    /// Events past this many in one wall-clock minute are dropped until the
+    /// minute rolls over; panics are always sent. Counted before sampling.
+    /// Breadcrumbs are not counted. Default 60; 0 sends only panics.
+    pub max_events_per_minute: u32,
+    /// Field keys, besides the defaults, whose values may appear in a report.
+    ///
+    /// A field logged with `error!`/`warn!`, an `extra`, a tag or a context
+    /// value is sent only when its key is allowed: otherwise a text value
+    /// becomes `[filtered]`. Booleans, and numbers under ten digits, are kept
+    /// under any key. The defaults: `request_id, tenant_id, user_id, method,
+    /// path, route, status, status_code, code, kind, error_kind, queue, job,
+    /// job_id, attempt, attempts, count, duration_ms, elapsed_ms, latency_ms,
+    /// target, module, module_path, file, line, version, release,
+    /// environment`. A key naming a credential, a session or an IP address
+    /// stays filtered even when listed here.
+    pub allowed_fields: Vec<String>,
+}
+
+impl Default for ErrorsConfig {
+    fn default() -> Self {
+        Self {
+            dsn: None,
+            environment: String::new(),
+            release: None,
+            sample_rate: 1.0,
+            max_events_per_minute: 60,
+            allowed_fields: Vec::new(),
+        }
+    }
+}
+
+/// The DSN carries the project key, so `Debug` says only whether one is set.
+impl std::fmt::Debug for ErrorsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErrorsConfig")
+            .field("dsn", &self.dsn.as_ref().map(|_| "[set]"))
+            .field("environment", &self.environment)
+            .field("release", &self.release)
+            .field("sample_rate", &self.sample_rate)
+            .field("max_events_per_minute", &self.max_events_per_minute)
+            .field("allowed_fields", &self.allowed_fields)
+            .finish()
+    }
+}
+
+impl ErrorsConfig {
+    /// The DSN, unless absent or blank.
+    fn dsn(&self) -> Option<&str> {
+        self.dsn.as_deref().map(str::trim).filter(|d| !d.is_empty())
+    }
 }
 
 /// Flushes the OTLP exporter on drop so the final span batch is not lost when
@@ -117,14 +176,14 @@ pub struct TelemetryConfig {
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
     #[cfg(feature = "errors")]
-    errors: Option<sentry::ClientInitGuard>,
+    client: Option<sentry::ClientInitGuard>,
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         // Closes the client, bounded by its 2-second shutdown timeout.
         #[cfg(feature = "errors")]
-        drop(self.errors.take());
+        drop(self.client.take());
         // Since opentelemetry 0.28 the provider is shut down by its owner, not
         // through the global: this flushes the last batch and stops the
         // exporter's thread.
@@ -224,25 +283,52 @@ pub fn init(cfg: TelemetryConfig) -> TelemetryGuard {
 /// filter on fmt (and on OTLP) admits and discards exactly what the global one
 /// did.
 pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard {
-    // Started before the subscriber so the first event already has a client.
+    init_with_errors(cfg, ErrorsConfig::default(), extra)
+}
+
+/// [`init_with`], plus error reporting per `errors`.
+///
+/// Built with the `errors` feature and given a DSN, it starts a Sentry-protocol
+/// client before the subscriber: panics are captured, `error!` becomes a
+/// scrubbed event, `warn!` inside [`with_request_scope`] a breadcrumb. Without
+/// a DSN it is exactly [`init_with`]. Built without the feature, a DSN only
+/// earns one warning in the log.
+///
+/// Panics, like [`init`], if a global subscriber is already set — and does so
+/// before starting a client, so a second call leaves the first one bound.
+pub fn init_with_errors(
+    cfg: TelemetryConfig,
+    errors: ErrorsConfig,
+    extra: Vec<BoxedLayer>,
+) -> TelemetryGuard {
+    // Started before the subscriber so the first event already has a client,
+    // but never when the subscriber cannot be installed: `init` panics then.
     #[cfg(feature = "errors")]
-    let (errors, invalid_dsn) = match errors::start(cfg.errors.as_ref()) {
-        errors::Started::On(client) => (Some(client), false),
-        errors::Started::Off => (None, false),
-        errors::Started::InvalidDsn => (None, true),
+    let (client, invalid_dsn) = if tracing::dispatcher::has_been_set() {
+        (None, false)
+    } else {
+        match errors::start(&errors) {
+            errors::Started::On(client) => (Some(client), false),
+            errors::Started::Off => (None, false),
+            errors::Started::InvalidDsn => (None, true),
+        }
     };
     #[cfg(feature = "errors")]
-    let reporting = errors.is_some();
+    let reporting = client.is_some();
     let guard = |provider| {
         // Logged once a subscriber exists; the DSN itself holds a key.
         #[cfg(feature = "errors")]
         if invalid_dsn {
             tracing::error!("the error-reporting DSN does not parse; error reporting disabled");
         }
+        #[cfg(not(feature = "errors"))]
+        if errors.dsn().is_some() {
+            tracing::warn!("built without the `errors` feature; errors are not reported");
+        }
         TelemetryGuard {
             provider,
             #[cfg(feature = "errors")]
-            errors,
+            client,
         }
     };
 
@@ -328,8 +414,6 @@ mod tests {
             env_filter: level.into(),
             log_format: LogFormat::Compact,
             otlp: None,
-            #[cfg(feature = "errors")]
-            errors: None,
         }
     }
 
@@ -463,8 +547,6 @@ mod tests {
                 endpoint: "http://127.0.0.1:9/v1/traces".into(),
                 headers: vec![("X-Test".into(), "1".into())],
             }),
-            #[cfg(feature = "errors")]
-            errors: None,
         });
         assert!(guard.provider.is_some(), "the exporter did not build");
         tracing::info_span!("probe").in_scope(|| tracing::info!("inside"));
@@ -478,10 +560,22 @@ mod tests {
             env_filter: "info".into(),
             log_format: LogFormat::Compact,
             otlp: None,
-            #[cfg(feature = "errors")]
-            errors: None,
         };
         assert!(cfg.otlp.is_none());
         assert_eq!(cfg.log_format, LogFormat::Compact);
+    }
+
+    /// Item 7: with error reporting on, an `info` env filter still leaves
+    /// `debug!`/`trace!` statically disabled.
+    #[cfg(feature = "errors")]
+    #[test]
+    fn error_reporting_keeps_the_static_max_level() {
+        let subscriber = stdout_subscriber(&cfg_at("info"), Vec::new())
+            .with(Some(errors::breadcrumb_layer()))
+            .with(Some(errors::error_layer()));
+        assert_eq!(
+            tracing::Subscriber::max_level_hint(&subscriber),
+            Some(LevelFilter::INFO)
+        );
     }
 }
