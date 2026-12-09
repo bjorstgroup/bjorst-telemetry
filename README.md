@@ -76,9 +76,11 @@ A service reads these from its environment and passes them in:
 `sample_rate` (default 1.0) keeps that fraction of events.
 `max_events_per_minute` (default 60) caps events per wall-clock minute: past
 it, events are dropped until the minute rolls over. The cap is applied
-**before** sampling, so sampled-out events still count. Panics are exempt and
-always sent. Breadcrumbs are not counted. A clock that steps backwards does not
-reset the window.
+**before** sampling, so sampled-out events still count. Panics have a cap of
+their own, the same number per minute, counted apart: a burst of errors never
+crowds out a panic, and a panic any request can trigger still cannot flood the
+host. Breadcrumbs are not counted. A clock that steps backwards does not reset
+the window.
 
 ### What leaves the process
 
@@ -97,15 +99,21 @@ an `error!`/`warn!` call), breadcrumb data, `extra`, tags, trace and OTel
 context data, the `other` maps of the device, OS, runtime, app, browser and GPU
 contexts, and exception mechanism data, a value is kept only when:
 
-- its key is on the allowlist (below, case-insensitive), or
-- it is a boolean, or a number of fewer than 10 digits (any key).
+- it is a string, or a number of fewer than 10 digits, under a key on the
+  allowlist (below, case-insensitive); or
+- it is a boolean (any key that is not sensitive).
 
-Anything else becomes `[filtered]`. A kept string is still scrubbed. Arrays and
-objects are checked element by element. Default list:
+Anything else becomes `[filtered]`, including every object and array, under
+any key. A kept string is still scrubbed. Default list:
 
-`request_id tenant_id user_id method path route status status_code code kind
-error_kind queue job job_id attempt attempts count duration_ms elapsed_ms
-latency_ms target module module_path file line version release environment`
+`request_id trace_id span_id tenant_id user_id method path route status
+status_code code kind error_kind queue job job_id attempt attempts count
+duration_ms elapsed_ms latency_ms target module module_path file line version
+release environment`
+
+Under the id keys (`request_id`, `tenant_id`, `user_id`, `job_id`, `trace_id`,
+`span_id`), and on the user id, a long hex or base64url run is the id and is
+kept; e-mail addresses, phone numbers and the other rules still apply.
 
 `ErrorsConfig::allowed_fields` adds keys to it. It cannot admit a sensitive key:
 a name containing `auth`, `cookie`, `token`, `secret`, `passw`, `api-key`,
@@ -133,24 +141,34 @@ configured.
 "Scrubbed" means `bjorst_telemetry::scrub` runs over the string. It replaces
 
 - a home-directory prefix (`/Users/x/`, `/home/x/`, `C:\Users\x\`) with `~/`;
-- a URL's credentials (`user:pass@`) with nothing, and its query or fragment
-  with `?[query]` / `#[fragment]`;
-- the value after a sensitive key (`password=…`, `"token": "…"`,
-  `Authorization: …`, `sid=…`) with `[filtered]`;
+- a URL's credentials (`user:pass@`, up to the URL's last `@`, so a password
+  holding `/ ? # @ :` goes whole) with nothing, and its query or fragment with
+  `?[query]` / `#[fragment]`;
+- the values of a Postgres error detail, keeping the columns:
+  `Key (full_name, dob)=([filtered]) already exists.`,
+  `Failing row contains ([filtered]).`;
+- the value after a sensitive key with `[filtered]`: always in `password=…`,
+  `sid=…` and `"token": "…"`; in `Authorization: …` and `Cookie: …` to the end
+  of the line; in any other `key: value` only when the value looks like a
+  token (8 or more characters with no blank, not a plain lower-case word
+  followed by more words), so `invalid token: signature expired` survives;
 - `Bearer` plus 16 or more token characters, `Basic` credentials, JWTs (starting
   `eyJ`, padded or not), `sk_`/`pk_`/`rk_` + `live_`/`test_` keys, 32 or more hex
   digits and 40 or more mixed-case base64url characters with `[token]`;
 - an e-mail address with `[email]`, whole: plus-tags, apostrophes, `&`,
-  non-ASCII and quoted local parts, IDN domains, and `%40` for `@`;
+  non-ASCII and quoted local parts, IDN domains, and `%40` or `%2540` for `@`;
 - IPv4 and IPv6 addresses with `[ip]`;
 - 10 to 15 digits (ASCII or Arabic-Indic), optionally led by `+`, grouped by
   spaces, hyphens, dots or brackets, `(0)` included, with `[phone]`
-  (`+234 (0) 801 234 5678`, `0801.234.5678`, `(0801) 234-5678`).
+  (`+234 (0) 801 234 5678`, `0801.234.5678`, `(0801) 234-5678`,
+  `guardian_08012345678`).
 
-UUIDs, ISO timestamps, decimals, versions, `a::b` paths and numbers under ten
-digits are left alone. A bare 10-to-15-digit number (a Unix timestamp, a large
-id) is redacted: the rule errs towards hiding. `scrub` is a single linear pass
-(1 MB of adversarial input takes under 60 ms in a release build), needs no
+UUIDs, ISO timestamps, decimals, three-part versions, `a::b` paths and numbers
+under ten digits are left alone. The rules err towards hiding: a bare
+10-to-15-digit number (a Unix timestamp, a large id) becomes `[phone]`, a
+four-part version (`1.2.3.4`) becomes `[ip]`, and a hex id of 32 or more digits
+in free text becomes `[token]`. `scrub` is a single linear pass (1 MB of
+adversarial input takes under 70 ms in a release build), needs no
 feature, and returns `Cow::Borrowed` when nothing changed, so use it on fields
 you log yourself.
 
@@ -196,24 +214,33 @@ request. There is no API to set request tags outside it.
 
 Without the feature `with_request_scope` returns the future unchanged.
 
-### What this does not do
+### What can still leave
 
-- It does not scrub structured log output going to stdout or OTLP. Run `scrub`
-  over any field you log that may carry personal data.
-- It cannot recognise a bare personal name or a street address, in a message,
-  an exception value or an allowlisted string field.
-- Short secrets (under 32 hex or 40 base64url characters) are only caught after
-  a sensitive key or `Bearer`/`Basic`.
-- Ids in URL paths (`/pupils/12345`) are kept; user, tenant and request ids are
-  sent by design.
-- Machine context (OS, runtime, app versions) is sent.
-- Attachments added to a scope, and transactions from a span layer you add
-  yourself, do not pass through `before_send`. Add neither.
+- Names and other free text in a message or an exception's text. The scrubber
+  knows the shapes above, not a name or a street address.
+- Personal values a service puts under an allowlisted key, such as `path` or
+  `kind`: they are scrubbed for the shapes above and nothing more. Never put a
+  name in a route path.
+- Ids in URL paths (`/pupils/12345`), and the user, tenant and request ids,
+  which are sent by design.
+- Short secrets: under 32 hex or 40 base64url characters they are caught only
+  after a sensitive key, `Bearer` or `Basic`.
+- Postgres error details lose their values as described above; any other
+  database message is only scrubbed.
+- Machine context (OS, runtime, app versions), release and environment.
+
+Hex ids in free text become `[token]`, so a trace id written into a message is
+lost: put trace ids in fields (`trace_id`), not in messages.
+
+Nothing is done to stdout or OTLP logs: run `scrub` over any field you log
+there that may carry personal data. Attachments added to a scope, and
+transactions from a span layer you add yourself, do not pass through
+`before_send`; add neither.
 
 ## Notes
 
-- Call `init` once, early, inside a Tokio runtime (the OTLP batch exporter spawns
-  on `runtime::Tokio`).
+- Call `init` once, early. The OTLP batch exporter runs on a thread of its own,
+  so no async runtime is needed.
 - If the OTLP exporter fails to build, the service degrades to stdout-only
   instead of crashing.
 - Hold the returned `TelemetryGuard` for the lifetime of the process. Dropping it
