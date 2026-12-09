@@ -1,10 +1,15 @@
 [package]
 name = "bjorst-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Bjorst Engineering <engineering@bjorst.com>"]
 license = "MIT"
-description = "Tracing + OTLP telemetry bootstrap for Bjorst axum services (generic endpoint/headers, Axiom-compatible)"
+description = "Tracing, OTLP span export and optional personal-data-scrubbed error reporting for Bjorst axum services"
+
+[features]
+# Error reporting to a Sentry-protocol host, with every event scrubbed of
+# personal data before it leaves the process. Off by default.
+errors = ["dep:sentry"]
 
 [dependencies]
 tracing = "0.1"
@@ -16,6 +21,11 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+# 0.49.6, not 0.49: BreadcrumbLayer and ErrorLayer replace the combined
+# tracing layer that 0.49.6 deprecates. Features match the first consumer's.
+sentry = { version = "0.49.6", optional = true, default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "reqwest", "rustls"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# `test`: captured-events transport, so no test sends anything anywhere.
+sentry = { version = "0.49.6", default-features = false, features = ["test"] }

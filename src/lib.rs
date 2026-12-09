@@ -9,6 +9,11 @@
 //! documentation for why the caller's `env_filter` cannot be allowed to reach
 //! them.
 //!
+//! With the `errors` feature, `TelemetryConfig::errors` also starts error
+//! reporting to a Sentry-protocol host, every event and breadcrumb scrubbed of
+//! personal data first. [`scrub`], [`request_span`] and the request-scope
+//! helpers need no feature.
+//!
 //! The crate is intentionally backend-agnostic. Axiom is just an OTLP endpoint
 //! plus two headers, so callers that target Axiom pass the endpoint and headers
 //! in [`OtlpConfig`]; no vendor logic lives here.
@@ -28,13 +33,21 @@
 //!             ("X-Axiom-Dataset".into(), "my-dataset".into()),
 //!         ],
 //!     }),
+//! #   #[cfg(feature = "errors")]
+//! #   errors: None,
 //! });
 //! // ... run the server; `_guard` flushes spans on drop.
 //! # }
 //! ```
 
+#[cfg(feature = "errors")]
+mod errors;
+mod request;
 mod scrub;
 
+#[cfg(feature = "errors")]
+pub use errors::ErrorsConfig;
+pub use request::{request_span, set_request_scope, with_request_scope};
 pub use scrub::scrub;
 
 use opentelemetry::trace::TracerProvider as _;
@@ -89,18 +102,29 @@ pub struct TelemetryConfig {
     /// When `Some`, spans are also exported over OTLP. When `None`, only the
     /// stdout layer is installed.
     pub otlp: Option<OtlpConfig>,
+    /// When `Some` with a DSN, errors are reported and panics captured; see
+    /// [`ErrorsConfig`]. Present only with the `errors` feature, so callers
+    /// without it compile unchanged.
+    #[cfg(feature = "errors")]
+    pub errors: Option<ErrorsConfig>,
 }
 
 /// Flushes the OTLP exporter on drop so the final span batch is not lost when
-/// the process exits. Holding it for the lifetime of the program is enough;
-/// when `otlp` was `None` the drop is a no-op.
+/// the process exits, and, when error reporting started, waits up to two
+/// seconds for queued events to send. Holding it for the lifetime of the
+/// program is enough; with neither configured the drop is a no-op.
 #[must_use = "dropping the guard immediately shuts telemetry down"]
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
+    #[cfg(feature = "errors")]
+    errors: Option<sentry::ClientInitGuard>,
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
+        // Closes the client, bounded by its 2-second shutdown timeout.
+        #[cfg(feature = "errors")]
+        drop(self.errors.take());
         // Since opentelemetry 0.28 the provider is shut down by its owner, not
         // through the global: this flushes the last batch and stops the
         // exporter's thread.
@@ -200,11 +224,37 @@ pub fn init(cfg: TelemetryConfig) -> TelemetryGuard {
 /// filter on fmt (and on OTLP) admits and discards exactly what the global one
 /// did.
 pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard {
+    // Started before the subscriber so the first event already has a client.
+    #[cfg(feature = "errors")]
+    let (errors, invalid_dsn) = match errors::start(cfg.errors.as_ref()) {
+        errors::Started::On(client) => (Some(client), false),
+        errors::Started::Off => (None, false),
+        errors::Started::InvalidDsn => (None, true),
+    };
+    #[cfg(feature = "errors")]
+    let reporting = errors.is_some();
+    let guard = |provider| {
+        // Logged once a subscriber exists; the DSN itself holds a key.
+        #[cfg(feature = "errors")]
+        if invalid_dsn {
+            tracing::error!("the error-reporting DSN does not parse; error reporting disabled");
+        }
+        TelemetryGuard {
+            provider,
+            #[cfg(feature = "errors")]
+            errors,
+        }
+    };
+
     let base = stdout_subscriber(&cfg, extra);
+    #[cfg(feature = "errors")]
+    let base = base
+        .with(reporting.then(errors::breadcrumb_layer))
+        .with(reporting.then(errors::error_layer));
 
     let Some(otlp) = cfg.otlp else {
         base.init();
-        return TelemetryGuard { provider: None };
+        return guard(None);
     };
 
     let mut builder = opentelemetry_otlp::SpanExporter::builder()
@@ -222,7 +272,7 @@ pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard
             // exporter cannot be constructed.
             base.init();
             tracing::error!(error = %err, "OTLP exporter build failed; span export disabled");
-            return TelemetryGuard { provider: None };
+            return guard(None);
         }
     };
 
@@ -245,9 +295,7 @@ pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard
 
     base.with(otel_layer).init();
 
-    TelemetryGuard {
-        provider: Some(provider),
-    }
+    guard(Some(provider))
 }
 
 #[cfg(test)]
@@ -280,6 +328,8 @@ mod tests {
             env_filter: level.into(),
             log_format: LogFormat::Compact,
             otlp: None,
+            #[cfg(feature = "errors")]
+            errors: None,
         }
     }
 
@@ -413,6 +463,8 @@ mod tests {
                 endpoint: "http://127.0.0.1:9/v1/traces".into(),
                 headers: vec![("X-Test".into(), "1".into())],
             }),
+            #[cfg(feature = "errors")]
+            errors: None,
         });
         assert!(guard.provider.is_some(), "the exporter did not build");
         tracing::info_span!("probe").in_scope(|| tracing::info!("inside"));
@@ -426,6 +478,8 @@ mod tests {
             env_filter: "info".into(),
             log_format: LogFormat::Compact,
             otlp: None,
+            #[cfg(feature = "errors")]
+            errors: None,
         };
         assert!(cfg.otlp.is_none());
         assert_eq!(cfg.log_format, LogFormat::Compact);
