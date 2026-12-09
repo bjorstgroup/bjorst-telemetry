@@ -17,10 +17,11 @@ type Finder = fn(&str, usize) -> Option<(usize, usize, &'static str)>;
 /// secrets before credentials so `Authorization: Bearer …` loses its whole
 /// value. No placeholder contains `@`, `=`, `:` or a digit, so a later rule
 /// never re-matches one.
-const RULES: [Finder; 13] = [
+const RULES: [Finder; 14] = [
     find_home,
     find_userinfo,
     find_query,
+    find_url_path,
     find_pg_key,
     find_pg_row,
     find_secret_value,
@@ -34,10 +35,11 @@ const RULES: [Finder; 13] = [
 ];
 
 /// [`RULES`] less the opaque-token and hex rules, for [`scrub_id`].
-const ID_RULES: [Finder; 11] = [
+const ID_RULES: [Finder; 12] = [
     find_home,
     find_userinfo,
     find_query,
+    find_url_path,
     find_pg_key,
     find_pg_row,
     find_secret_value,
@@ -56,6 +58,10 @@ const ID_RULES: [Finder; 11] = [
 ///   password may hold `/ ? # @ :`) is removed; a query or fragment that
 ///   carries `key=` (`/reset?token=…`, `#access_token=…`) becomes `?[query]`
 ///   or `#[fragment]`;
+/// - in a URL's path, the first segment holding a run of 20 or more letters
+///   and digits that mixes upper case, lower case and digits (a capability
+///   URL such as a push endpoint, `/fcm/send/<id>:<token>`), and the rest of
+///   the path after it, become `[token]`;
 /// - the values in a Postgres detail, `Key (cols)=(values)` and `Failing row
 ///   contains (values)`, become `[filtered]`, keeping the columns;
 /// - the value after a sensitive key (`password`, `passwd`, `secret`, `token`,
@@ -221,6 +227,52 @@ fn find_userinfo(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
         return Some((host, host + last_at + 1, ""));
     }
     None
+}
+
+/// A capability URL's secret path segment: `https://fcm.googleapis.com/fcm/send/<id>:<token>`,
+/// `…/wpush/v2/<token>`. A segment is opaque when it holds a run of 20 or more
+/// ASCII letters and digits mixing all three classes; a UUID, a slug or a
+/// route name never does. From that segment to the end of the path becomes
+/// `[token]`: one match per URL keeps the rule a single forward pass.
+fn find_url_path(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = s.get(at..)?.find("://") {
+        let host = at + offset + 3;
+        let path_end = host + count_while(b, host, |c| !ends_token(c) && c != b'?' && c != b'#');
+        at = host + count_while(b, host, |c| !ends_token(c));
+        let Some(slash) = b[host..path_end].iter().position(|&c| c == b'/') else {
+            continue;
+        };
+        let mut seg = host + slash + 1;
+        while seg < path_end {
+            let len = b[seg..path_end]
+                .iter()
+                .position(|&c| c == b'/')
+                .unwrap_or(path_end - seg);
+            if is_opaque_segment(&b[seg..seg + len]) {
+                let mut end = path_end;
+                while matches!(
+                    b[end - 1],
+                    b'.' | b',' | b';' | b':' | b'!' | b')' | b']' | b'}'
+                ) {
+                    end -= 1;
+                }
+                return Some((seg, end, "[token]"));
+            }
+            seg += len + 1;
+        }
+    }
+    None
+}
+
+fn is_opaque_segment(seg: &[u8]) -> bool {
+    seg.split(|c| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.iter().any(u8::is_ascii_uppercase)
+            && run.iter().any(u8::is_ascii_lowercase)
+            && run.iter().any(u8::is_ascii_digit)
+    })
 }
 
 /// `Key (cols)=(values)`, as Postgres writes it in an error's detail: the
@@ -445,6 +497,11 @@ fn find_secret_value(s: &str, from: usize) -> Option<(usize, usize, &'static str
                 (v, v + word)
             }
         };
+        // Scrubbed already: the value's own `]` would end it one short, and a
+        // second pass would write `[filtered]]`.
+        if b[start..].starts_with(b"[filtered]") {
+            continue;
+        }
         while end > start && b[end - 1] == b' ' {
             end -= 1;
         }
@@ -1097,6 +1154,73 @@ mod tests {
         }
     }
 
+    /// A push endpoint is a capability URL with no query: the path segment is
+    /// the secret, and nothing else in the URL marks it.
+    #[test]
+    fn capability_url_paths_lose_their_opaque_segment() {
+        let cases = [
+            (
+                "push to https://fcm.googleapis.com/fcm/send/eHk3Rk9xT1E:APA91bHPRgkF3JUikC4ENAHEeMrd41Zxv3hVZjC9KtT8OvPVGJ-hQMRKRrZuJAEcl7B338qju59zJMjw2DE failed",
+                "push to https://fcm.googleapis.com/fcm/send/[token] failed",
+            ),
+            (
+                "https://updates.push.services.mozilla.com/wpush/v2/gAAAAABk3x9Qm2Lr8Vt4Zp.",
+                "https://updates.push.services.mozilla.com/wpush/v2/[token].",
+            ),
+            (
+                "https://web.push.apple.com/QGuQyavXutnMH3fKp7Rz2Wd/x?topic=a",
+                "https://web.push.apple.com/[token]?[query]",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+        for input in [
+            "https://api.example.com/api/v1/students/550e8400-e29b-41d4-a716-446655440000",
+            "https://api.example.com/API/V1/Students/550E8400-E29B-41D4-A716-446655440000/edit",
+            "https://h.example/reports/term-2-2026-report-cards/Term2Report",
+            "https://h.example/assets/AbcdefghijklmnopqrstUVWXYZ",
+            "https://h.example/fcm/send",
+            "see /fcm/send/AbCdEf0123456789AbCdEf0123",
+        ] {
+            assert!(
+                matches!(scrub(input), Cow::Borrowed(_)),
+                "changed {input:?} into {:?}",
+                scrub(input)
+            );
+        }
+    }
+
+    /// Call sites that scrub by hand are scrubbed again by the stdout layer: a
+    /// second pass must change nothing.
+    #[test]
+    fn scrubbing_twice_changes_nothing() {
+        let inputs = [
+            "mail ada@example.com, call +234 (0) 801 234 5678 from 203.0.113.7",
+            "GET https://user:pw@api.example.com/reset?token=8f3a9c1e2b7d4f60&email=ada%40x.ng done",
+            "see https://x.example/cb#access_token=abc123.",
+            "Key (email)=(ada@x.ng) already exists.",
+            "Key (lower(email::text))=(ada (obi), x) already exists.",
+            "Failing row contains (1, Ada Obi, (x, y), null).",
+            "password=hunter2 user=bob; client_secret: abcd1234",
+            "Authorization: Bearer abcdefghijklmnop0123",
+            "Cookie: sid=abc; theme=dark",
+            r#"{"api_key": "k-123", "token": "zzzzzzzzzz"}"#,
+            "password: hunter22 now",
+            "creds Basic dXNlcjpwYXNzd29yZA== sent",
+            "sk_live_51HxAbc123 and key 3f786850e387550fdab836ed7e6dc881de23001b",
+            "got AbCdEf0123456789AbCdEf0123456789AbCdEf0123xyz",
+            "https://fcm.googleapis.com/fcm/send/eHk3Rk9xT1E:APA91bHPRgkF3JUikC4ENAHEeMrd41Zxv3h",
+            "at /Users/ada.obi/src/main.rs:3 and C:\\Users\\Ada\\app.exe",
+            "peer [2001:db8::8a2e:370:7334]:443 ts=1733740800",
+            "postgres://gakuin:a@b@db/x and ada%2540x.ng",
+        ];
+        for input in inputs {
+            let once = scrub(input).into_owned();
+            assert_eq!(scrub(&once), once, "input: {input:?}");
+        }
+    }
+
     /// Item 5: linear time. A megabyte of each adversarial shape.
     #[test]
     fn a_megabyte_of_adversarial_text_scrubs_quickly() {
@@ -1130,6 +1254,8 @@ mod tests {
             "x://u:",
             "%2540",
             "token: ",
+            "://a/",
+            "/AbCdEfGhIj0123456789",
         ];
         for piece in unit {
             let input = piece.repeat((1usize << 20) / piece.len());

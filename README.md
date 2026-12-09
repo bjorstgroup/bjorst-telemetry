@@ -3,8 +3,8 @@
 Tracing + OpenTelemetry bootstrap shared across Bjorst axum services.
 
 A single `init` call installs a `tracing_subscriber` registry with an
-`EnvFilter`, a stdout fmt layer, and — optionally — a batched OTLP span
-exporter. The crate is backend-agnostic: Axiom is just an OTLP endpoint plus two
+`EnvFilter`, a stdout fmt layer that scrubs personal data from every value it
+writes, and — optionally — a batched OTLP span exporter. The crate is backend-agnostic: Axiom is just an OTLP endpoint plus two
 headers, so vendor specifics stay in the caller.
 
 ## Usage
@@ -32,10 +32,32 @@ async fn main() {
 }
 ```
 
+## Stdout is scrubbed
+
+Since 0.3.0 every line the stdout layer writes has passed through `scrub`
+(below), in every `LogFormat`: the message, every event field and every span
+field, whether recorded with `%`, `?`, as a string, as an error (each error in
+its source chain) or later with `Span::record`. Scrubbing is per value, as the
+value is recorded, never over the finished line, so a JSON line stays valid
+JSON whatever a value holds, and numbers and booleans keep their type. Field
+names, the target, the level and span names are code and pass untouched.
+
+`scrub` is idempotent: a call site that already wraps a value in `scrub` is
+written exactly as it scrubbed it.
+
+The JSON format keeps the shape of `tracing_subscriber`'s (`timestamp`,
+`level`, `fields`, `target`, `span`, `spans`); event fields are now in name
+order.
+
+What the rules cannot recognise still reaches stdout: a name or a street
+address in a message, a number logged as a number (a phone number as `u64`
+is written as is), and anything under 32 hex or 40 base64url characters that
+no key, scheme or URL marks as a secret.
+
 ## Error reporting (feature `errors`)
 
 ```toml
-bjorst-telemetry = { version = "0.2", features = ["errors"] }
+bjorst-telemetry = { version = "0.3", features = ["errors"] }
 ```
 
 Off by default. `TelemetryConfig` is unchanged from 0.1.0; error reporting is
@@ -144,6 +166,11 @@ configured.
 - a URL's credentials (`user:pass@`, up to the URL's last `@`, so a password
   holding `/ ? # @ :` goes whole) with nothing, and its query or fragment with
   `?[query]` / `#[fragment]`;
+- in a URL's path, the first segment holding a run of 20 or more letters and
+  digits that mixes upper case, lower case and digits (a capability URL, such
+  as a push endpoint `https://fcm.googleapis.com/fcm/send/<id>:<token>`), and
+  the rest of the path after it, with `[token]`; a UUID, a slug or a route
+  name never matches;
 - the values of a Postgres error detail, keeping the columns:
   `Key (full_name, dob)=([filtered]) already exists.`,
   `Failing row contains ([filtered]).`;
@@ -232,8 +259,8 @@ Without the feature `with_request_scope` returns the future unchanged.
 Hex ids in free text become `[token]`, so a trace id written into a message is
 lost: put trace ids in fields (`trace_id`), not in messages.
 
-Nothing is done to stdout or OTLP logs: run `scrub` over any field you log
-there that may carry personal data. Attachments added to a scope, and
+Stdout is scrubbed (above); OTLP span attributes are not: run `scrub` over
+any span field that may carry personal data if spans are exported. Attachments added to a scope, and
 transactions from a span layer you add yourself, do not pass through
 `before_send`; add neither.
 

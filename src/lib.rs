@@ -2,7 +2,8 @@
 //!
 //! A single [`init`] call wires a `tracing_subscriber` registry with:
 //! - an `EnvFilter` (from a caller-supplied directive string),
-//! - a stdout fmt layer ([`LogFormat`] — JSON, compact, or the default),
+//! - a stdout fmt layer ([`LogFormat`] — JSON, compact, or the default) that
+//!   runs [`scrub`] over the message and every event and span field value,
 //! - and, when [`TelemetryConfig::otlp`] is set, a batched OTLP span exporter.
 //!
 //! [`init_with`] takes additional layers, each carrying its own filter. See its
@@ -42,6 +43,7 @@
 mod errors;
 mod request;
 mod scrub;
+mod stdout;
 
 pub use request::{request_span, with_request_scope};
 pub use scrub::scrub;
@@ -50,7 +52,11 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
 use tracing_subscriber::{
-    fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer, Registry,
+    fmt::{self, MakeWriter},
+    layer::SubscriberExt,
+    registry::LookupSpan,
+    util::SubscriberInitExt,
+    EnvFilter, Layer, Registry,
 };
 
 /// An extra layer for [`init_with`], erased so callers can pass a heterogeneous
@@ -220,11 +226,37 @@ fn resolve_filter(directive: &str) -> EnvFilter {
 fn stdout_subscriber(
     cfg: &TelemetryConfig,
     extra: Vec<BoxedLayer>,
-) -> impl tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync {
+) -> impl tracing::Subscriber + for<'a> LookupSpan<'a> + Send + Sync {
+    stdout_subscriber_to(cfg, extra, std::io::stdout)
+}
+
+/// [`stdout_subscriber`], writing to `writer`: a test reads back the lines.
+fn stdout_subscriber_to<W>(
+    cfg: &TelemetryConfig,
+    extra: Vec<BoxedLayer>,
+    writer: W,
+) -> impl tracing::Subscriber + for<'a> LookupSpan<'a> + Send + Sync
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    // Every message and field value, on events and spans, is scrubbed as it
+    // is recorded (`stdout.rs`), whatever the format: stdout is shipped on.
     let fmt_layer = match cfg.log_format {
-        LogFormat::Json => fmt::layer().json().boxed(),
-        LogFormat::Compact => fmt::layer().compact().with_target(false).boxed(),
-        LogFormat::Default => fmt::layer().boxed(),
+        LogFormat::Json => fmt::layer()
+            .fmt_fields(stdout::ScrubbedJsonFields)
+            .event_format(stdout::ScrubbedJson)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Compact => fmt::layer()
+            .compact()
+            .with_target(false)
+            .fmt_fields(stdout::ScrubbedFields)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Default => fmt::layer()
+            .fmt_fields(stdout::ScrubbedFields)
+            .with_writer(writer)
+            .boxed(),
     }
     .with_filter(resolve_filter(&cfg.env_filter));
 
@@ -567,6 +599,190 @@ mod tests {
         };
         assert!(cfg.otlp.is_none());
         assert_eq!(cfg.log_format, LogFormat::Compact);
+    }
+
+    /// What the stdout tests plant. Each value is one a log line must not
+    /// carry; [`LEAKS`] holds the part of each that would give it away.
+    const EMAIL: &str = "ada.obi@example.com";
+    const PHONE: &str = "+2348012345678";
+    const PG_DETAIL: &str = "Key (email)=(a@b.c) already exists.";
+    const URL: &str = "https://ada:hunter2@api.example.com/reset?token=8f3a9c1e2b7d&next=x";
+    const BEARER: &str = "Bearer abcdEFGH1234ijklMNOP5678";
+    const LEAKS: [&str; 6] = [
+        "ada.obi",
+        "8012345678",
+        "a@b.c",
+        "hunter2",
+        "8f3a9c1e2b7d",
+        "abcdEFGH1234ijklMNOP5678",
+    ];
+    /// Ids are how support finds a record: they must survive.
+    const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const TRICKY: &str = "quote \" brace } newline \n tab \t backslash \\ end";
+
+    fn planted() -> String {
+        format!("mail {EMAIL} call {PHONE} detail {PG_DETAIL} url {URL} auth {BEARER}")
+    }
+
+    /// Read through `Debug` only.
+    #[derive(Debug)]
+    struct Contact {
+        #[allow(dead_code)]
+        email: String,
+    }
+
+    /// An error whose message and source both carry planted text.
+    #[derive(Debug)]
+    struct Failure(std::io::Error);
+
+    impl std::fmt::Display for Failure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "insert failed for {EMAIL}")
+        }
+    }
+
+    impl std::error::Error for Failure {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One error event, written by the real stdout layer into a buffer, with
+    /// the planted text in the message, a `%` field, a `?` field, an error
+    /// chain, a span field set at creation and one recorded later.
+    fn capture(log_format: LogFormat) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buf);
+        let cfg = TelemetryConfig {
+            log_format,
+            ..cfg_at("info")
+        };
+        let subscriber = stdout_subscriber_to(&cfg, Vec::new(), move || Sink(Arc::clone(&sink)));
+        tracing::subscriber::with_default(subscriber, || {
+            let plant = planted();
+            let failure = Failure(std::io::Error::other(PG_DETAIL));
+            let span = tracing::info_span!(
+                "request",
+                tenant_id = %ID,
+                who = %plant,
+                later = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            span.record("later", plant.as_str());
+            tracing::error!(
+                record_id = %ID,
+                count = 42u64,
+                ok = true,
+                display = %plant,
+                debug = ?Contact { email: plant.clone() },
+                hand = %scrub(&plant),
+                tricky = TRICKY,
+                error = &failure as &(dyn std::error::Error + 'static),
+                "failed for {plant}"
+            );
+        });
+        let bytes = std::mem::take(&mut *buf.lock().expect("sink"));
+        String::from_utf8(bytes).expect("utf-8 output")
+    }
+
+    fn assert_no_leaks(out: &str) {
+        for leak in LEAKS {
+            assert!(!out.contains(leak), "{leak:?} reached stdout:\n{out}");
+        }
+    }
+
+    /// Text formats colour field names; the assertions read the plain text.
+    fn strip_ansi(text: &str) -> String {
+        let mut plain = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('\x1b') {
+            plain.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = rest.find('m').map_or("", |end| &rest[end + 1..]);
+        }
+        plain.push_str(rest);
+        plain
+    }
+
+    fn json_line(out: &str) -> serde_json::Value {
+        serde_json::from_str(out.trim_end()).expect("the line is JSON")
+    }
+
+    #[test]
+    fn json_stdout_carries_no_planted_value() {
+        assert_no_leaks(&capture(LogFormat::Json));
+    }
+
+    /// A value holding quotes, braces and a newline cannot break the line.
+    #[test]
+    fn json_stdout_is_one_valid_object_per_event() {
+        let out = capture(LogFormat::Json);
+        assert_eq!(out.lines().count(), 1, "one event, one line:\n{out}");
+        let line = json_line(&out);
+        assert_eq!(line["fields"]["tricky"], TRICKY, "{out}");
+        assert_eq!(line["level"], "ERROR");
+    }
+
+    #[test]
+    fn json_stdout_keeps_ids_numbers_and_booleans() {
+        let out = capture(LogFormat::Json);
+        let line = json_line(&out);
+        assert_eq!(line["fields"]["count"], serde_json::json!(42), "{out}");
+        assert_eq!(line["fields"]["ok"], serde_json::json!(true), "{out}");
+        assert_eq!(line["fields"]["record_id"], ID, "{out}");
+        assert_eq!(line["span"]["tenant_id"], ID, "{out}");
+        assert_eq!(line["span"]["name"], "request", "{out}");
+        assert_eq!(line["spans"][0]["tenant_id"], ID, "{out}");
+    }
+
+    /// The scrubber ran over each value; the value did not just go missing.
+    #[test]
+    fn json_stdout_shows_placeholders_where_values_were() {
+        let line = json_line(&capture(LogFormat::Json));
+        let scrubbed = scrub(&planted()).into_owned();
+        assert!(scrubbed.contains("[email]") && scrubbed.contains("[filtered]"));
+        assert_eq!(line["fields"]["message"], format!("failed for {scrubbed}"));
+        assert_eq!(line["fields"]["display"], scrubbed);
+        assert_eq!(line["span"]["who"], scrubbed);
+        assert_eq!(line["span"]["later"], scrubbed);
+        assert!(line["fields"]["debug"]
+            .as_str()
+            .is_some_and(|debug| debug.contains("[email]")));
+        assert_eq!(line["fields"]["error"], "insert failed for [email]");
+    }
+
+    /// A call site that scrubs by hand is written exactly as it scrubbed.
+    #[test]
+    fn json_stdout_leaves_a_hand_scrubbed_value_as_it_was() {
+        let line = json_line(&capture(LogFormat::Json));
+        assert_eq!(line["fields"]["hand"], scrub(&planted()).into_owned());
+    }
+
+    #[test]
+    fn text_stdout_carries_no_planted_value() {
+        for format in [LogFormat::Compact, LogFormat::Default] {
+            let out = strip_ansi(&capture(format));
+            assert_no_leaks(&out);
+            assert!(out.contains("failed for mail [email]"), "{out}");
+            assert!(out.contains(ID), "the id was lost: {out}");
+            assert!(out.contains("count=42"), "{out}");
+            assert!(out.contains("ok=true"), "{out}");
+            // The error's source chain is still written, scrubbed.
+            assert!(out.contains("error.sources="), "{out}");
+        }
     }
 
     /// Item 7: with error reporting on, an `info` env filter still leaves
