@@ -17,10 +17,12 @@ type Finder = fn(&str, usize) -> Option<(usize, usize, &'static str)>;
 /// secrets before credentials so `Authorization: Bearer …` loses its whole
 /// value. No placeholder contains `@`, `=`, `:` or a digit, so a later rule
 /// never re-matches one.
-const RULES: [Finder; 11] = [
+const RULES: [Finder; 13] = [
     find_home,
     find_userinfo,
     find_query,
+    find_pg_key,
+    find_pg_row,
     find_secret_value,
     find_credential,
     find_email,
@@ -31,21 +33,41 @@ const RULES: [Finder; 11] = [
     find_phone,
 ];
 
+/// [`RULES`] less the opaque-token and hex rules, for [`scrub_id`].
+const ID_RULES: [Finder; 11] = [
+    find_home,
+    find_userinfo,
+    find_query,
+    find_pg_key,
+    find_pg_row,
+    find_secret_value,
+    find_credential,
+    find_email,
+    find_ipv6,
+    find_ipv4,
+    find_phone,
+];
+
 /// Replace personal data and secrets in free text with a placeholder:
 ///
 /// - a home directory (`/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`)
 ///   becomes `~/`;
-/// - URL userinfo (`scheme://user:pass@`) is removed; a query or fragment that
+/// - URL userinfo (`scheme://user:pass@`, up to the URL's last `@`, so a
+///   password may hold `/ ? # @ :`) is removed; a query or fragment that
 ///   carries `key=` (`/reset?token=…`, `#access_token=…`) becomes `?[query]`
 ///   or `#[fragment]`;
+/// - the values in a Postgres detail, `Key (cols)=(values)` and `Failing row
+///   contains (values)`, become `[filtered]`, keeping the columns;
 /// - the value after a sensitive key (`password`, `passwd`, `secret`, `token`,
-///   `sid`, `session`, `api_key`, `apikey`, `authorization`, `cookie`, as
-///   `key=value`, `key: value` or `"key": "value"`) becomes `[filtered]`;
+///   `sid`, `session`, `api_key`, `apikey`, `authorization`, `cookie`)
+///   becomes `[filtered]`: always as `key=value` or `"key": "value"`, and as
+///   `key: value` when the value is token-shaped (eight or more characters,
+///   no blank) or the key is an `Authorization` or `Cookie` header;
 /// - `Bearer <16+ token characters>`, `Basic <base64>`, a JWT (`eyJ…`, three or
 ///   more dot-joined base64url segments), `sk_`/`pk_`/`rk_` + `live`/`test`
 ///   keys, 32+ hex digits, and 40+ base64url characters mixing upper case,
 ///   lower case and digits become `[token]`;
-/// - an e-mail address — `%40` counts as `@`; quoted, non-ASCII and
+/// - an e-mail address — `%40` and `%2540` count as `@`; quoted, non-ASCII and
 ///   apostrophe local parts and unicode domains included — becomes `[email]`;
 /// - an IPv4 or IPv6 address becomes `[ip]`;
 /// - 10 to 15 digits (ASCII or Arabic-Indic), optionally led by `+`, grouped by
@@ -54,14 +76,26 @@ const RULES: [Finder; 11] = [
 ///
 /// UUIDs, ISO timestamps, decimals, semantic versions, Rust paths, file paths,
 /// hex colours and numbers under ten digits are left alone. A bare
-/// 10-to-15-digit number (a Unix timestamp, a large id) is redacted: the rules
-/// err towards hiding.
+/// 10-to-15-digit number (a Unix timestamp, a large id) is redacted, and four
+/// dotted numbers (`1.2.3.4`) read as an address: the rules err towards hiding.
 ///
 /// It cannot recognise a bare personal name. Returns [`Cow::Borrowed`] when
 /// nothing matched, so scrubbing clean text costs no allocation.
 pub fn scrub(input: &str) -> Cow<'_, str> {
+    scrub_with(input, &RULES)
+}
+
+/// [`scrub`] for a value that is an id (`request_id`, `trace_id`, …): a long
+/// hex or base64url run is the id itself, so it is not turned into `[token]`.
+/// Every other rule applies.
+#[cfg_attr(not(feature = "errors"), allow(dead_code))]
+pub(crate) fn scrub_id(input: &str) -> Cow<'_, str> {
+    scrub_with(input, &ID_RULES)
+}
+
+fn scrub_with<'a>(input: &'a str, rules: &[Finder]) -> Cow<'a, str> {
     let mut out = Cow::Borrowed(input);
-    for find in RULES {
+    for &find in rules {
         if let Some(replaced) = replace_all(&out, find) {
             out = Cow::Owned(replaced);
         }
@@ -153,20 +187,135 @@ fn find_home(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
     None
 }
 
+/// `scheme://user:password@host`: the userinfo ends at the last `@` of the
+/// URL, since a password may hold `/`, `?`, `#`, `:` and `@`. An `@` past the
+/// host (`https://h.example:8443/a?e=x@y`, `https://h.example/@ada`) is not
+/// userinfo: before the first `/`, `?` or `#` there must be a `:` that is not
+/// a host's port.
 fn find_userinfo(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
     let b = s.as_bytes();
     let mut at = from;
     while let Some(offset) = s.get(at..)?.find("://") {
         let host = at + offset + 3;
-        let len = count_while(b, host, |c| {
-            !ends_token(c) && !matches!(c, b'/' | b'?' | b'#' | b'@')
-        });
-        if len > 0 && b.get(host + len) == Some(&b'@') {
-            return Some((host, host + len + 1, ""));
+        let len = count_while(b, host, |c| !ends_token(c));
+        // Every later `://` in this token is looked at by this pass already.
+        at = host + len;
+        let url = &b[host..host + len];
+        let Some(last_at) = url.iter().rposition(|&c| c == b'@') else {
+            continue;
+        };
+        let before = &url[..last_at];
+        let first_sep = before.iter().position(|&c| matches!(c, b'/' | b'?' | b'#'));
+        let Some(sep) = first_sep else {
+            return Some((host, host + last_at + 1, ""));
+        };
+        let Some(colon) = before[..sep].iter().position(|&c| c == b':') else {
+            continue;
+        };
+        let user = &before[..colon];
+        let port = before[colon + 1..sep].iter().all(u8::is_ascii_digit);
+        let hostname = user.contains(&b'.') || user == b"localhost" || user.starts_with(b"[");
+        if port && hostname {
+            continue;
         }
-        at = host;
+        return Some((host, host + last_at + 1, ""));
     }
     None
+}
+
+/// `Key (cols)=(values)`, as Postgres writes it in an error's detail: the
+/// values become `[filtered]`, the column list and the brackets stay.
+fn find_pg_key(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    const KEY: &str = "Key (";
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = s.get(at..)?.find(KEY) {
+        let open = at + offset + KEY.len();
+        at = open;
+        // The column list may hold expressions: `lower(email::text)`.
+        let Some(close) = closing(b, open, 256) else {
+            continue;
+        };
+        if !b[close..].starts_with(b")=(") {
+            continue;
+        }
+        let end = values_end(b, close + 3);
+        if end > close + 3 {
+            return Some((close + 3, end, "[filtered]"));
+        }
+    }
+    None
+}
+
+/// `Failing row contains (values)`: the whole row becomes `([filtered])`.
+fn find_pg_row(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    const ROW: &str = "Failing row contains (";
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = s.get(at..)?.find(ROW) {
+        let open = at + offset + ROW.len();
+        at = open;
+        let end = values_end(b, open);
+        if end > open {
+            return Some((open, end, "[filtered]"));
+        }
+    }
+    None
+}
+
+/// The `)` closing the bracket opened just before `from`, within `cap` bytes
+/// and on the same line.
+fn closing(b: &[u8], from: usize, cap: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for (i, &c) in b.iter().enumerate().skip(from).take(cap) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'\n' | b'\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where a value list starting at `from` ends: at its matching `)` when what
+/// follows reads like the rest of the detail, otherwise at the line's last
+/// `)` (a value holding a stray `)`), otherwise at the line's end. The line is
+/// scanned to its end only when the match then runs that far.
+fn values_end(b: &[u8], from: usize) -> usize {
+    let last_or_end = || {
+        let line_end = from + count_while(b, from, |c| c != b'\n' && c != b'\r');
+        b[from..line_end]
+            .iter()
+            .rposition(|&c| c == b')')
+            .map_or(line_end, |i| from + i)
+    };
+    let Some(close) = closing(b, from, usize::MAX) else {
+        return last_or_end();
+    };
+    let tail = &b[close + 1..];
+    let known = [
+        &b" already exists"[..],
+        b" is not present",
+        b" is still referenced",
+        b" conflicts with",
+    ];
+    if tail.is_empty()
+        || matches!(
+            tail[0],
+            b'.' | b'"' | b'\'' | b',' | b';' | b'}' | b'\n' | b'\r'
+        )
+        || known.iter().any(|k| tail.starts_with(k))
+    {
+        close
+    } else {
+        last_or_end()
+    }
 }
 
 fn is_query_key(c: u8) -> bool {
@@ -227,6 +376,12 @@ fn is_sensitive_key(key: &str) -> bool {
     key == "sid" || key.ends_with("_sid") || CONTAINS.iter().any(|w| key.contains(w))
 }
 
+/// `Authorization` and `Cookie`/`Set-Cookie` header names.
+fn is_header_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.ends_with("authorization") || key.ends_with("cookie")
+}
+
 fn find_secret_value(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
     let b = s.as_bytes();
     let mut at = from;
@@ -259,14 +414,36 @@ fn find_secret_value(s: &str, from: usize) -> Option<(usize, usize, &'static str
                         && !matches!(c, b'&' | b';' | b',' | b'"' | b'\'' | b'}' | b']' | b')')
                 }),
             ),
-            // `key: value` runs to the end of the line: a cookie header's
-            // `a=1; b=2` is one value.
-            _ => (
+            // A header's `key: value` runs to the end of the line: a cookie
+            // header's `a=1; b=2` is one value, as is `Basic <credential>`.
+            _ if is_header_key(&s[key_end - key..key_end]) => (
                 v,
                 v + count_while(b, v, |c| {
                     !matches!(c, b'\n' | b'\r' | b',' | b'"' | b'\'' | b'}' | b']')
                 }),
             ),
+            // Any other `key: value` only when the value is token-shaped, eight
+            // characters or more: the whole value one blank-free run, or a
+            // first word that is not plain lower-case letters (`hunter22 now`).
+            // `invalid token: signature expired` is prose.
+            _ => {
+                let stop = |c: u8| matches!(c, b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')');
+                let word = count_while(b, v, |c| !c.is_ascii_whitespace() && !stop(c));
+                if word < 8 {
+                    continue;
+                }
+                // Looked at only past an eight-character word, and only across
+                // the blanks after it: the scrub stays linear.
+                let after = v + word + count_while(b, v + word, |c| c == b' ' || c == b'\t');
+                let whole = b
+                    .get(after)
+                    .is_none_or(|&c| c == b'\n' || c == b'\r' || stop(c));
+                let plain = b[v..v + word].iter().all(u8::is_ascii_lowercase);
+                if plain && !whole {
+                    continue;
+                }
+                (v, v + word)
+            }
         };
         while end > start && b[end - 1] == b' ' {
             end -= 1;
@@ -366,6 +543,8 @@ fn find_email(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
         let sep = match b[i] {
             b'@' => 1,
             _ if b.get(i + 1..i + 3).is_some_and(|x| x == b"40") => 3,
+            // Encoded twice: `%2540`.
+            _ if b.get(i + 1..i + 5).is_some_and(|x| x == b"2540") => 5,
             _ => continue,
         };
         let (Some(start), Some(end)) = (local_start(s, from, i), domain_end(s, i + sep)) else {
@@ -624,8 +803,8 @@ fn find_phone(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
     None
 }
 
-/// Is the run starting at `start` part of a larger token: glued to a word,
-/// hyphen- or dot-joined to one (a UUID group, a version), or continuing a
+/// Is the run starting at `start` part of a larger token: glued to a letter or
+/// digit, hyphen- or dot-joined to one (a UUID group, a version), or continuing a
 /// number written with `:`, `/` or `,` (a time, a date, a thousands group)?
 fn joined_before(s: &str, start: usize) -> bool {
     let mut back = s[..start].chars().rev();
@@ -633,8 +812,8 @@ fn joined_before(s: &str, start: usize) -> bool {
         return false;
     };
     let before = back.next();
+    // `_` does not join: `guardian_08012345678` is a phone in a name.
     prev.is_alphanumeric()
-        || prev == '_'
         || (matches!(prev, '-' | '.') && before.is_some_and(char::is_alphanumeric))
         || (matches!(prev, ':' | '/' | ',') && before.is_some_and(is_digit))
 }
@@ -647,7 +826,6 @@ fn joined_after(s: &str, end: usize) -> bool {
     };
     let after = ahead.next();
     next.is_alphanumeric()
-        || next == '_'
         || (matches!(next, '-' | '.') && after.is_some_and(char::is_alphanumeric))
         || (matches!(next, ':' | '/' | ',') && after.is_some_and(is_digit))
 }
@@ -763,7 +941,7 @@ mod tests {
                 r#"{"api_key": "[filtered]", "n": 1}"#,
             ),
             ("sid=s3cr3t&x=1", "sid=[filtered]&x=1"),
-            ("client_secret: abc", "client_secret: [filtered]"),
+            ("client_secret: abcd1234", "client_secret: [filtered]"),
             ("Authorization: Bearer abc", "Authorization: [filtered]"),
             (
                 "key 3f786850e387550fdab836ed7e6dc881de23001b end",
@@ -835,12 +1013,123 @@ mod tests {
         }
     }
 
+    /// Final pass, item 1: a password with `/ ? # @ :` or percent-encoding
+    /// loses the whole userinfo, for every scheme.
+    #[test]
+    fn userinfo_goes_whole_whatever_the_password_holds() {
+        let cases = [
+            ("postgres://gakuin:ab/cd@db:5432/x", "postgres://db:5432/x"),
+            ("postgres://gakuin:a?b@db/x ok", "postgres://db/x ok"),
+            ("postgres://gakuin:a#b@db/x", "postgres://db/x"),
+            ("postgres://gakuin:a@b@db/x", "postgres://db/x"),
+            ("redis://:p@ss@cache:6379/0", "redis://cache:6379/0"),
+            ("redis://:pw@h", "redis://h"),
+            ("nats://bus:p:w/x@nats:4222", "nats://nats:4222"),
+            ("amqp://mq:p%2Fw%40x%3F@rabbit/vh", "amqp://rabbit/vh"),
+            (
+                "url \"http://u:a/b?c#d@h.example/p\" end",
+                "url \"http://h.example/p\" end",
+            ),
+            // An `@` after the host is not userinfo.
+            ("https://medium.example/@ada", "https://medium.example/@ada"),
+            (
+                "https://h.example:8443/a?e=ada@x.ng",
+                "https://h.example:8443/a?[query]",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+    }
+
+    /// Final pass, item 2: Postgres error details keep the columns, not the row.
+    #[test]
+    fn postgres_details_lose_their_values() {
+        let cases = [
+            (
+                "Key (full_name, dob)=(Ada Obi, 2014-03-02) already exists.",
+                "Key (full_name, dob)=([filtered]) already exists.",
+            ),
+            (
+                r#"Key (phone)=(08012345678) is not present in table "guardians"."#,
+                r#"Key (phone)=([filtered]) is not present in table "guardians"."#,
+            ),
+            (
+                "Key (lower(email::text))=(ada (obi), x) already exists.",
+                "Key (lower(email::text))=([filtered]) already exists.",
+            ),
+            (
+                "Key (name)=(Ada) Obi) already exists.",
+                "Key (name)=([filtered]) already exists.",
+            ),
+            (
+                "Failing row contains (1, Ada Obi, (x, y), null).",
+                "Failing row contains ([filtered]).",
+            ),
+            (
+                r#"{"detail":"Key (email)=(ada@x.ng) already exists."}"#,
+                r#"{"detail":"Key (email)=([filtered]) already exists."}"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+    }
+
+    /// Final pass, item 5.
+    #[test]
+    fn last_shapes() {
+        let cases = [
+            ("ada%2540x.ng", "[email]"),
+            ("guardian_08012345678", "guardian_[phone]"),
+            ("password: hunter22 now", "password: [filtered] now"),
+            // Four dotted numbers read as an address; the rule errs to hiding.
+            ("version 1.2.3.4", "version [ip]"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+        for input in ["invalid token: signature expired", "session: expired"] {
+            assert!(
+                matches!(scrub(input), Cow::Borrowed(_)),
+                "changed {input:?}"
+            );
+        }
+    }
+
     /// Item 5: linear time. A megabyte of each adversarial shape.
     #[test]
     fn a_megabyte_of_adversarial_text_scrubs_quickly() {
         let unit = [
-            "a", "a@", "@a", "a.", "1 ", "1-", "+1", "eyJa.", "bearer ", "Basic ", "?a=", "#a=",
-            "a=", "a: ", "://", "1.", "a:", "::", "%40", "(0) ", "٠", "sk_live_", "ab",
+            "a",
+            "a@",
+            "@a",
+            "a.",
+            "1 ",
+            "1-",
+            "+1",
+            "eyJa.",
+            "bearer ",
+            "Basic ",
+            "?a=",
+            "#a=",
+            "a=",
+            "a: ",
+            "://",
+            "1.",
+            "a:",
+            "::",
+            "%40",
+            "(0) ",
+            "٠",
+            "sk_live_",
+            "ab",
+            "Key (a)=(",
+            "Key (",
+            "Failing row contains (",
+            "x://u:",
+            "%2540",
+            "token: ",
         ];
         for piece in unit {
             let input = piece.repeat((1usize << 20) / piece.len());
