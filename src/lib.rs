@@ -117,15 +117,19 @@ pub struct ErrorsConfig {
     /// Fraction of events kept, clamped to `0.0..=1.0`. Default `1.0`.
     pub sample_rate: f32,
     /// Events past this many in one wall-clock minute are dropped until the
-    /// minute rolls over; panics are always sent. Counted before sampling.
-    /// Breadcrumbs are not counted. Default 60; 0 sends only panics.
+    /// minute rolls over. Panics have a cap of their own, the same number,
+    /// counted apart. Counted before sampling. Breadcrumbs are not counted.
+    /// Default 60; 0 sends nothing.
     pub max_events_per_minute: u32,
     /// Field keys, besides the defaults, whose values may appear in a report.
     ///
     /// A field logged with `error!`/`warn!`, an `extra`, a tag or a context
-    /// value is sent only when its key is allowed: otherwise a text value
-    /// becomes `[filtered]`. Booleans, and numbers under ten digits, are kept
-    /// under any key. The defaults: `request_id, tenant_id, user_id, method,
+    /// value is sent only when it is a scalar under an allowed key: otherwise
+    /// it becomes `[filtered]`. Strings are scrubbed; numbers must be under ten
+    /// digits; objects and arrays are always filtered; booleans are kept under
+    /// any key. Under the id keys (`request_id`, `tenant_id`, `user_id`,
+    /// `job_id`, `trace_id`, `span_id`) a long hex id is kept, not read as a
+    /// token. The defaults: `request_id, trace_id, span_id, tenant_id, user_id, method,
     /// path, route, status, status_code, code, kind, error_kind, queue, job,
     /// job_id, attempt, attempts, count, duration_ms, elapsed_ms, latency_ms,
     /// target, module, module_path, file, line, version, release,

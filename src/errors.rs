@@ -18,7 +18,7 @@ use tracing_subscriber::filter::{filter_fn, LevelFilter};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-use crate::scrub::scrub;
+use crate::scrub::{scrub, scrub_id};
 use crate::ErrorsConfig;
 
 /// The outcome of [`start`]: a running client, or why there is none.
@@ -54,6 +54,9 @@ fn unix_minute() -> u64 {
 /// the captured-events client.
 fn client_options(cfg: &ErrorsConfig, clock: fn() -> u64) -> ClientOptions {
     let cap = RateCap::new(cfg.max_events_per_minute);
+    // Panics count apart, so a burst of errors never crowds one out, but a
+    // panic any request can trigger still cannot flood the host.
+    let panic_cap = RateCap::new(cfg.max_events_per_minute);
     let policy = Arc::new(Policy::new(&cfg.allowed_fields));
     let crumb_policy = Arc::clone(&policy);
     let sample_rate = if cfg.sample_rate.is_nan() {
@@ -66,10 +69,10 @@ fn client_options(cfg: &ErrorsConfig, clock: fn() -> u64) -> ClientOptions {
         .sample_rate(sample_rate)
         .shutdown_timeout(Duration::from_secs(2))
         .maybe_release(cfg.release.clone())
-        // The cap runs here, before the SDK samples: sampled-out events count.
-        // A panic is always reported.
+        // The caps run here, before the SDK samples: sampled-out events count.
         .before_send(move |event| {
-            (is_panic(&event) || cap.admit(clock())).then(|| scrub_event(event, &policy))
+            let cap = if is_panic(&event) { &panic_cap } else { &cap };
+            cap.admit(clock()).then(|| scrub_event(event, &policy))
         })
         // Only inside `with_request_scope`: anywhere else the current hub is a
         // worker thread's, shared by every request that thread runs next.
@@ -149,8 +152,10 @@ impl RateCap {
 
 /// Field keys whose values an error report may carry by default. See
 /// [`ErrorsConfig::allowed_fields`](crate::ErrorsConfig::allowed_fields).
-pub(crate) const DEFAULT_ALLOWED_FIELDS: [&str; 28] = [
+pub(crate) const DEFAULT_ALLOWED_FIELDS: [&str; 30] = [
     "request_id",
+    "trace_id",
+    "span_id",
     "tenant_id",
     "user_id",
     "method",
@@ -181,6 +186,29 @@ pub(crate) const DEFAULT_ALLOWED_FIELDS: [&str; 28] = [
 ];
 
 const FILTERED: &str = "[filtered]";
+
+/// Keys whose value is an id: a long hex or base64url run there is the id, not
+/// a secret, so it is kept (see [`crate::scrub::scrub_id`]).
+const ID_FIELDS: [&str; 6] = [
+    "request_id",
+    "tenant_id",
+    "user_id",
+    "job_id",
+    "trace_id",
+    "span_id",
+];
+
+/// Scrub a value kept under `key`.
+fn scrub_field(key: &str, s: &mut String) {
+    let clean = if ID_FIELDS.contains(&key.to_ascii_lowercase().as_str()) {
+        scrub_id(s)
+    } else {
+        scrub(s)
+    };
+    if let Cow::Owned(clean) = clean {
+        *s = clean;
+    }
+}
 
 /// Field keys whose values may leave the process: [`DEFAULT_ALLOWED_FIELDS`]
 /// plus [`ErrorsConfig::allowed_fields`], never a sensitive name.
@@ -254,29 +282,27 @@ fn scrub_value(value: &mut Value) {
     }
 }
 
-/// A field value leaves only under an allowed key. Booleans, and numbers of
-/// fewer than ten digits, leave under any non-sensitive key; a kept string is
-/// still scrubbed; an object's keys are judged one by one.
+/// A field value leaves only as a scalar: a boolean (or null) under any
+/// non-sensitive key; a number of fewer than ten digits, or a string, only
+/// under an allowed key, the string scrubbed. An object or an array becomes
+/// `[filtered]` under every key: what it nests was never judged.
 fn filter_field(key: &str, value: &mut Value, policy: &Policy) {
-    if is_sensitive_name(key) {
-        *value = Value::String(FILTERED.into());
-        return;
-    }
-    match value {
-        Value::Null | Value::Bool(_) => {}
+    let keep = match value {
+        Value::Null | Value::Bool(_) => !is_sensitive_name(key),
         Value::Number(n) => {
-            if n.to_string().bytes().filter(u8::is_ascii_digit).count() >= 10 {
-                *value = Value::String(FILTERED.into());
-            }
+            policy.allows(key) && n.to_string().bytes().filter(u8::is_ascii_digit).count() < 10
         }
-        _ if !policy.allows(key) => *value = Value::String(FILTERED.into()),
-        Value::String(s) => scrub_string(s),
-        Value::Array(items) => items.iter_mut().for_each(|v| filter_field(key, v, policy)),
-        Value::Object(map) => {
-            for (key, value) in map.iter_mut() {
-                filter_field(key, value, policy);
+        Value::String(s) => {
+            let allowed = policy.allows(key);
+            if allowed {
+                scrub_field(key, s);
             }
+            allowed
         }
+        Value::Array(_) | Value::Object(_) => false,
+    };
+    if !keep {
+        *value = Value::String(FILTERED.into());
     }
 }
 
@@ -429,7 +455,7 @@ fn scrub_event(mut event: Event<'static>, policy: &Policy) -> Event<'static> {
     // operator's configuration.
     event.server_name = None;
     event.user = event.user.take().and_then(|user| user.id).map(|id| User {
-        id: Some(scrub(&id).into_owned()),
+        id: Some(scrub_id(&id).into_owned()),
         ..Default::default()
     });
     if let Some(request) = event.request.as_mut() {
@@ -469,7 +495,7 @@ fn scrub_event(mut event: Event<'static>, policy: &Policy) -> Event<'static> {
     }
     for (key, value) in event.tags.iter_mut() {
         if policy.allows(key) {
-            scrub_string(value);
+            scrub_field(key, value);
         } else {
             *value = FILTERED.into();
         }
@@ -1015,9 +1041,9 @@ mod tests {
         assert_eq!(frame.package.as_deref(), Some("~/app.exe"));
     }
 
-    /// Item 8: a panic is always reported, whatever the cap says.
+    /// Item 8: errors past the cap never crowd out a panic.
     #[test]
-    fn a_panic_is_exempt_from_the_cap() {
+    fn errors_past_the_cap_never_crowd_out_a_panic() {
         let cfg = ErrorsConfig {
             max_events_per_minute: 1,
             ..Default::default()
@@ -1044,6 +1070,80 @@ mod tests {
         );
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].exception.values[0].ty, "panic");
+    }
+
+    /// Final pass, item 3: panics have a cap of their own, counted apart.
+    #[test]
+    fn panics_have_their_own_cap() {
+        let cfg = ErrorsConfig {
+            max_events_per_minute: 2,
+            ..Default::default()
+        };
+        let panic_event = || Event {
+            exception: vec![Exception {
+                ty: "panic".into(),
+                mechanism: Some(Mechanism {
+                    ty: "panic".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let events = with_captured_events_options(
+            || {
+                for _ in 0..3 {
+                    sentry::capture_message("error", sentry::Level::Error);
+                }
+                for _ in 0..3 {
+                    sentry::capture_event(panic_event());
+                }
+            },
+            client_options(&cfg, || 7),
+        );
+        let panics = events.iter().filter(|e| is_panic(e)).count();
+        assert_eq!((events.len() - panics, panics), (2, 2));
+    }
+
+    /// Final pass, item 4: numbers and nested values, and ids left whole.
+    #[test]
+    fn numbers_and_nested_values_need_an_allowed_scalar_key() {
+        let hex = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let event = captured(Event {
+            extra: Map::from([
+                ("dob".to_owned(), 20_140_302.into()),
+                ("count".to_owned(), 3.into()),
+                ("flag".to_owned(), true.into()),
+                (
+                    "route".to_owned(),
+                    Value::Object(
+                        [("name".to_owned(), "Ada Obi".into())]
+                            .into_iter()
+                            .collect(),
+                    ),
+                ),
+                ("path".to_owned(), Value::Array(vec!["Ada Obi".into()])),
+                ("trace_id".to_owned(), hex.into()),
+                ("span_id".to_owned(), "00f067aa0ba902b7".into()),
+                ("job_id".to_owned(), format!("{hex} ada@x.ng").into()),
+            ]),
+            tags: Map::from([("request_id".to_owned(), hex.to_owned())]),
+            ..Default::default()
+        });
+        let sent = json(&event);
+        for leaked in ["20140302", "Ada Obi", "ada@x.ng"] {
+            assert!(!sent.contains(leaked), "{leaked:?} was sent: {sent}");
+        }
+        let extra = &event.extra;
+        assert_eq!(extra["count"], Value::from(3));
+        assert_eq!(extra["flag"], Value::from(true));
+        assert_eq!(extra["route"], Value::from(FILTERED));
+        assert_eq!(extra["path"], Value::from(FILTERED));
+        assert_eq!(extra["trace_id"], Value::from(hex));
+        assert_eq!(extra["span_id"], Value::from("00f067aa0ba902b7"));
+        assert_eq!(extra["job_id"], Value::from(format!("{hex} [email]")));
+        assert_eq!(event.tags["request_id"], hex);
     }
 
     static BACKWARDS: AtomicU64 = AtomicU64::new(0);
