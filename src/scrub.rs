@@ -1,43 +1,68 @@
 //! Personal-data scrubbing for free text.
 //!
-//! A hand-written byte scan rather than regular expressions: what decides a
-//! match is mostly what may sit *next to* it (a UUID's hyphen, a timestamp's
-//! colon), which is plainer as code than as look-around. Every character a rule
-//! matches is ASCII, so every slice boundary is a `char` boundary and text
-//! around a match, in any script, is copied through untouched.
+//! A hand-written scan rather than regular expressions: what decides a match is
+//! mostly what sits *next to* it (a UUID's hyphen, a timestamp's colon), which
+//! is plainer as code than as look-around. Every rule finds a span and every
+//! span starts and ends on a `char` boundary, so text around a match, in any
+//! script, is copied through untouched. Every backward or forward look is
+//! bounded, so the whole scrub stays linear in the input.
 
 use std::borrow::Cow;
 
-type Finder = fn(&[u8], usize) -> Option<(usize, usize)>;
+/// `(start, end, replacement)` of the next match at or after `from`.
+type Finder = fn(&str, usize) -> Option<(usize, usize, &'static str)>;
 
-/// Applied in order. Tokens go first so `Bearer <jwt>` becomes one `[token]`;
-/// no placeholder contains `@` or a digit, so later rules never re-match one.
-const RULES: [(Finder, &str); 3] = [
-    (find_token, "[token]"),
-    (find_email, "[email]"),
-    (find_phone, "[phone]"),
+/// Applied in order, each over the previous one's output. URLs go first so
+/// their credentials and queries never reach the narrower rules; key/value
+/// secrets before credentials so `Authorization: Bearer …` loses its whole
+/// value. No placeholder contains `@`, `=`, `:` or a digit, so a later rule
+/// never re-matches one.
+const RULES: [Finder; 11] = [
+    find_home,
+    find_userinfo,
+    find_query,
+    find_secret_value,
+    find_credential,
+    find_email,
+    find_opaque,
+    find_hex,
+    find_ipv6,
+    find_ipv4,
+    find_phone,
 ];
 
-/// Replace personal data in free text with a placeholder:
+/// Replace personal data and secrets in free text with a placeholder:
 ///
-/// - an e-mail address with `[email]`;
-/// - `Bearer <credential>` (any case), or a JWT — three or more base64url
-///   segments joined by dots whose header opens with `ey`/`ew`, as base64url
-///   JSON always does — with `[token]`;
-/// - a run of 10 to 15 digits, optionally led by `+` and grouped by single
-///   spaces or hyphens, with `[phone]`.
+/// - a home directory (`/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`)
+///   becomes `~/`;
+/// - URL userinfo (`scheme://user:pass@`) is removed; a query or fragment that
+///   carries `key=` (`/reset?token=…`, `#access_token=…`) becomes `?[query]`
+///   or `#[fragment]`;
+/// - the value after a sensitive key (`password`, `passwd`, `secret`, `token`,
+///   `sid`, `session`, `api_key`, `apikey`, `authorization`, `cookie`, as
+///   `key=value`, `key: value` or `"key": "value"`) becomes `[filtered]`;
+/// - `Bearer <16+ token characters>`, `Basic <base64>`, a JWT (`eyJ…`, three or
+///   more dot-joined base64url segments), `sk_`/`pk_`/`rk_` + `live`/`test`
+///   keys, 32+ hex digits, and 40+ base64url characters mixing upper case,
+///   lower case and digits become `[token]`;
+/// - an e-mail address — `%40` counts as `@`; quoted, non-ASCII and
+///   apostrophe local parts and unicode domains included — becomes `[email]`;
+/// - an IPv4 or IPv6 address becomes `[ip]`;
+/// - 10 to 15 digits (ASCII or Arabic-Indic), optionally led by `+`, grouped by
+///   spaces, hyphens, dots or brackets (`+234 (0) 801 234 5678`), become
+///   `[phone]`.
 ///
-/// A digit run glued to a word, or continued by `:`/`,`/`/` and a digit, is not
-/// a phone number: UUIDs, ISO timestamps, decimals and version strings survive,
-/// as does any number under ten digits. A bare 10-to-15-digit number (a Unix
-/// timestamp, a large id) is redacted: the rule errs towards hiding.
+/// UUIDs, ISO timestamps, decimals, semantic versions, Rust paths, file paths,
+/// hex colours and numbers under ten digits are left alone. A bare
+/// 10-to-15-digit number (a Unix timestamp, a large id) is redacted: the rules
+/// err towards hiding.
 ///
 /// It cannot recognise a bare personal name. Returns [`Cow::Borrowed`] when
 /// nothing matched, so scrubbing clean text costs no allocation.
 pub fn scrub(input: &str) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(input);
-    for (find, placeholder) in RULES {
-        if let Some(replaced) = replace_all(&out, find, placeholder) {
+    for find in RULES {
+        if let Some(replaced) = replace_all(&out, find) {
             out = Cow::Owned(replaced);
         }
     }
@@ -45,14 +70,14 @@ pub fn scrub(input: &str) -> Cow<'_, str> {
 }
 
 /// `None` when `find` matched nothing.
-fn replace_all(input: &str, find: Finder, placeholder: &str) -> Option<String> {
-    let bytes = input.as_bytes();
+fn replace_all(input: &str, find: Finder) -> Option<String> {
     let mut out: Option<String> = None;
     let mut copied = 0;
-    while let Some((start, end)) = find(bytes, copied) {
+    while let Some((start, end, with)) = find(input, copied) {
+        debug_assert!(copied <= start && start < end, "a rule must advance");
         let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
         buf.push_str(&input[copied..start]);
-        buf.push_str(placeholder);
+        buf.push_str(with);
         copied = end;
     }
     let mut buf = out?;
@@ -60,9 +85,21 @@ fn replace_all(input: &str, find: Finder, placeholder: &str) -> Option<String> {
     Some(buf)
 }
 
+/// Longest e-mail local part (RFC 5321) and the cap on every other look-back.
+const MAX_LOCAL: usize = 64;
+/// Longest domain name.
+const MAX_DOMAIN: usize = 255;
+
 fn count_while(b: &[u8], from: usize, pred: impl Fn(u8) -> bool) -> usize {
     b.get(from..)
         .map_or(0, |rest| rest.iter().take_while(|&&c| pred(c)).count())
+}
+
+/// Like [`count_while`], backwards from `end`, never below `floor` nor more
+/// than `cap` bytes.
+fn count_back(b: &[u8], floor: usize, end: usize, cap: usize, pred: impl Fn(u8) -> bool) -> usize {
+    let floor = floor.max(end.saturating_sub(cap));
+    b[floor..end].iter().rev().take_while(|&&c| pred(c)).count()
 }
 
 fn is_word(c: u8) -> bool {
@@ -78,147 +115,541 @@ fn is_b64token(c: u8) -> bool {
     is_b64url(c) || matches!(c, b'.' | b'~' | b'+' | b'/')
 }
 
-fn find_token(b: &[u8], from: usize) -> Option<(usize, usize)> {
-    (from..b.len()).find_map(|i| bearer_at(b, i).or_else(|| jwt_at(b, i)).map(|end| (i, end)))
+/// Ends a URL or a bare token in prose.
+fn ends_token(c: u8) -> bool {
+    c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'`')
+}
+
+fn find_home(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = b.get(at..)?.iter().position(|&c| c == b'/' || c == b'\\') {
+        let i = at + offset;
+        at = i + 1;
+        let (start, sep) = if b[i..].starts_with(b"/Users/") || b[i..].starts_with(b"/home/") {
+            (i, b'/')
+        } else if i >= 2
+            && b[i - 1] == b':'
+            && b[i - 2].is_ascii_alphabetic()
+            && b.get(i..i + 7)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"\\users\\"))
+        {
+            (i - 2, b'\\')
+        } else {
+            continue;
+        };
+        // `/srv/home/…` is not a home directory.
+        if start > 0 && (is_word(b[start - 1]) || matches!(b[start - 1], b'/' | b'.' | b'-')) {
+            continue;
+        }
+        let name_start = i + if b[i + 1] == b'h' { 6 } else { 7 };
+        let name = count_while(b, name_start, |c| {
+            !matches!(c, b'/' | b'\\') && !ends_token(c)
+        });
+        if (1..=MAX_LOCAL).contains(&name) && b.get(name_start + name) == Some(&sep) {
+            return Some((start, name_start + name + 1, "~/"));
+        }
+    }
+    None
+}
+
+fn find_userinfo(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = s.get(at..)?.find("://") {
+        let host = at + offset + 3;
+        let len = count_while(b, host, |c| {
+            !ends_token(c) && !matches!(c, b'/' | b'?' | b'#' | b'@')
+        });
+        if len > 0 && b.get(host + len) == Some(&b'@') {
+            return Some((host, host + len + 1, ""));
+        }
+        at = host;
+    }
+    None
+}
+
+fn is_query_key(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'[' | b']' | b'%')
+}
+
+fn find_query(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = b.get(at..)?.iter().position(|&c| c == b'?' || c == b'#') {
+        let i = at + offset;
+        at = i + 1;
+        if i == 0 || ends_token(b[i - 1]) {
+            continue;
+        }
+        let key = count_while(b, i + 1, is_query_key).min(MAX_LOCAL);
+        if key == 0 || b.get(i + 1 + key) != Some(&b'=') {
+            continue;
+        }
+        let mut end = i + 1 + count_while(b, i + 1, |c| !ends_token(c));
+        while end > i + 1
+            && matches!(
+                b[end - 1],
+                b'.' | b',' | b';' | b':' | b'!' | b')' | b']' | b'}'
+            )
+        {
+            end -= 1;
+        }
+        let with = if b[i] == b'?' {
+            "?[query]"
+        } else {
+            "#[fragment]"
+        };
+        return Some((i, end, with));
+    }
+    None
+}
+
+fn is_key(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// A key whose value is a secret or a session: `client_secret`, `x-api-key`,
+/// `Set-Cookie`, `sid`, `session_id`.
+fn is_sensitive_key(key: &str) -> bool {
+    const CONTAINS: [&str; 9] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "session",
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+    ];
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    key == "sid" || key.ends_with("_sid") || CONTAINS.iter().any(|w| key.contains(w))
+}
+
+fn find_secret_value(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    let mut at = from;
+    while let Some(offset) = b.get(at..)?.iter().position(|&c| c == b'=' || c == b':') {
+        let p = at + offset;
+        at = p + 1;
+        let sep = b[p];
+        // `a::b` paths and `==` comparisons are not assignments.
+        if b.get(p + 1) == Some(&sep) || (p > 0 && b[p - 1] == sep) {
+            continue;
+        }
+        let mut key_end = p - count_back(b, from, p, MAX_LOCAL, |c| c == b' ');
+        if key_end > from && matches!(b[key_end - 1], b'"' | b'\'') {
+            key_end -= 1;
+        }
+        let key = count_back(b, from, key_end, MAX_LOCAL, is_key);
+        if key == 0 || !is_sensitive_key(&s[key_end - key..key_end]) {
+            continue;
+        }
+        let v = p + 1 + count_while(b, p + 1, |c| c == b' ' || c == b'\t');
+        let (start, mut end) = match b.get(v) {
+            Some(&quote @ (b'"' | b'\'')) => (
+                v + 1,
+                v + 1 + count_while(b, v + 1, |c| c != quote && c != b'\n'),
+            ),
+            _ if sep == b'=' => (
+                v,
+                v + count_while(b, v, |c| {
+                    !c.is_ascii_whitespace()
+                        && !matches!(c, b'&' | b';' | b',' | b'"' | b'\'' | b'}' | b']' | b')')
+                }),
+            ),
+            // `key: value` runs to the end of the line: a cookie header's
+            // `a=1; b=2` is one value.
+            _ => (
+                v,
+                v + count_while(b, v, |c| {
+                    !matches!(c, b'\n' | b'\r' | b',' | b'"' | b'\'' | b'}' | b']')
+                }),
+            ),
+        };
+        while end > start && b[end - 1] == b' ' {
+            end -= 1;
+        }
+        if end > start {
+            return Some((start, end, "[filtered]"));
+        }
+    }
+    None
+}
+
+fn find_credential(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    (from..b.len()).find_map(|i| {
+        let end = match b[i] {
+            b'b' | b'B' => bearer_at(b, i).or_else(|| basic_at(b, i)),
+            b'e' => jwt_at(b, i),
+            _ => None,
+        };
+        end.map(|end| (i, end, "[token]"))
+    })
+}
+
+/// `word` (any case) at `i`, not inside a longer word, then blanks; returns
+/// where the credential starts.
+fn scheme_at(b: &[u8], i: usize, word: &[u8]) -> Option<usize> {
+    let found = b.get(i..i + word.len())?;
+    if !found.eq_ignore_ascii_case(word) || (i > 0 && is_word(b[i - 1])) {
+        return None;
+    }
+    let blanks = count_while(b, i + word.len(), |c| c == b' ' || c == b'\t');
+    (blanks > 0).then_some(i + word.len() + blanks)
 }
 
 fn bearer_at(b: &[u8], i: usize) -> Option<usize> {
-    const WORD: &[u8] = b"bearer";
-    let word = b.get(i..i + WORD.len())?;
-    if !word.eq_ignore_ascii_case(WORD) || (i > 0 && is_word(b[i - 1])) {
-        return None;
-    }
-    let mut end = i + WORD.len();
-    let spaces = count_while(b, end, |c| c == b' ' || c == b'\t');
-    end += spaces;
-    let credential = count_while(b, end, is_b64token);
-    if spaces == 0 || credential == 0 {
-        return None;
-    }
-    end += credential;
-    Some(end + count_while(b, end, |c| c == b'='))
+    let start = scheme_at(b, i, b"bearer")?;
+    let credential = count_while(b, start, is_b64token);
+    // Shorter words are prose: "the bearer of bad news".
+    (credential >= 16)
+        .then(|| start + credential + count_while(b, start + credential, |c| c == b'='))
+}
+
+fn basic_at(b: &[u8], i: usize) -> Option<usize> {
+    let start = scheme_at(b, i, b"basic")?;
+    let body = count_while(b, start, |c| {
+        c.is_ascii_alphanumeric() || c == b'+' || c == b'/'
+    });
+    let len = body + count_while(b, start + body, |c| c == b'=');
+    let text = &b[start..start + body];
+    let mixed = text.iter().any(u8::is_ascii_digit)
+        || (text.iter().any(u8::is_ascii_uppercase) && text.iter().any(u8::is_ascii_lowercase));
+    let end = start + len;
+    (len >= 8 && len % 4 == 0 && mixed && !b.get(end).copied().is_some_and(is_word)).then_some(end)
 }
 
 fn jwt_at(b: &[u8], i: usize) -> Option<usize> {
-    // Base64url of `{"` is `ey`; of `{` and a newline, `ew`.
-    if b.get(i) != Some(&b'e') || !matches!(b.get(i + 1), Some(b'y' | b'w')) {
+    // A JWT header is base64url JSON: `{"` encodes as `eyJ`.
+    if !b[i..].starts_with(b"eyJ") || (i > 0 && is_b64url(b[i - 1])) {
         return None;
     }
-    if i > 0 && is_b64url(b[i - 1]) {
-        return None;
-    }
-    let header = count_while(b, i, is_b64url);
+    let segment = |from: usize| {
+        let body = count_while(b, from, is_b64url);
+        (body, body + count_while(b, from + body, |c| c == b'='))
+    };
+    let (header, mut end) = segment(i);
     if header < 10 {
         return None;
     }
-    let mut end = i + header;
+    end += i;
     let mut dots = 0;
     while b.get(end) == Some(&b'.') {
-        let segment = count_while(b, end + 1, is_b64url);
-        if segment == 0 && dots == 0 {
+        let (body, len) = segment(end + 1);
+        if body == 0 && dots == 0 {
             break; // the payload may not be empty
         }
         dots += 1;
-        end += 1 + segment;
-        if segment == 0 {
+        end += 1 + len;
+        if body == 0 {
             break; // an empty signature (`alg: none`) ends the token
         }
     }
     (dots >= 2).then_some(end)
 }
 
-fn is_local_part(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-')
+/// RFC 5322 `atext`, less `/`, `=` and `?`, which in logs more often join an
+/// address to the text before it than belong to it.
+fn is_local_char(c: char) -> bool {
+    c.is_alphanumeric() || ".!#$%&'*+-^_`{|}~".contains(c)
 }
 
-fn is_domain(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'.' || c == b'-'
-}
-
-fn find_email(b: &[u8], from: usize) -> Option<(usize, usize)> {
+fn find_email(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
     let mut at = from;
-    while let Some(offset) = b.get(at..)?.iter().position(|&c| c == b'@') {
+    while let Some(offset) = b.get(at..)?.iter().position(|&c| c == b'@' || c == b'%') {
         let i = at + offset;
-        let local = b[from..i]
-            .iter()
-            .rev()
-            .take_while(|&&c| is_local_part(c))
-            .count();
-        let mut end = i + 1 + count_while(b, i + 1, is_domain);
-        // A sentence may end straight after the address.
-        while end > i + 1 && matches!(b[end - 1], b'.' | b'-') {
-            end -= 1;
-        }
-        if local > 0 && is_domain_name(&b[i + 1..end]) {
-            return Some((i - local, end));
-        }
         at = i + 1;
+        let sep = match b[i] {
+            b'@' => 1,
+            _ if b.get(i + 1..i + 3).is_some_and(|x| x == b"40") => 3,
+            _ => continue,
+        };
+        let (Some(start), Some(end)) = (local_start(s, from, i), domain_end(s, i + sep)) else {
+            continue;
+        };
+        return Some((start, end, "[email]"));
     }
     None
 }
 
-/// At least two labels, none empty or hyphen-edged, and an alphabetic TLD.
-fn is_domain_name(d: &[u8]) -> bool {
-    let labels: Vec<&[u8]> = d.split(|&c| c == b'.').collect();
+fn local_start(s: &str, floor: usize, at: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut floor = floor.max(at.saturating_sub(MAX_LOCAL + 2));
+    while !s.is_char_boundary(floor) {
+        floor += 1;
+    }
+    // `"ada obi"@x.ng`
+    if at > floor + 1 && b[at - 1] == b'"' {
+        let open = s[floor..at - 1].rfind('"')? + floor;
+        return (!s[open..at].contains('\n') && open + 1 < at - 1).then_some(open);
+    }
+    let mut start = at;
+    for (i, c) in s[floor..at].char_indices().rev() {
+        if !is_local_char(c) {
+            break;
+        }
+        start = floor + i;
+    }
+    // An opening quote or stray punctuation is not part of the address.
+    let lead =
+        s[start..at].find(|c: char| c.is_alphanumeric() || c == '_' || c == '+' || c == '-')?;
+    Some(start + lead)
+}
+
+fn domain_end(s: &str, from: usize) -> Option<usize> {
+    let rest = s.get(from..)?;
+    let mut end = from;
+    for (i, c) in rest.char_indices() {
+        if i >= MAX_DOMAIN || !(c.is_alphanumeric() || c == '.' || c == '-') {
+            break;
+        }
+        end = from + i + c.len_utf8();
+    }
+    // A sentence may end straight after the address.
+    let domain = s[from..end].trim_end_matches(['.', '-']);
+    let labels: Vec<&str> = domain.split('.').collect();
     let tld = labels[labels.len() - 1];
-    labels.len() >= 2
+    let tld_ok = (tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic))
+        || (tld.starts_with("xn--") && tld.len() > 4);
+    let valid = labels.len() >= 2
+        && tld_ok
         && labels
             .iter()
-            .all(|l| !l.is_empty() && l[0] != b'-' && l[l.len() - 1] != b'-')
-        && tld.len() >= 2
-        && tld.iter().all(u8::is_ascii_alphabetic)
+            .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'));
+    valid.then_some(from + domain.len())
 }
 
-fn find_phone(b: &[u8], from: usize) -> Option<(usize, usize)> {
+/// Maximal runs of `class` at or after `from`, as `(start, end)`.
+fn runs(b: &[u8], from: usize, class: fn(u8) -> bool) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut i = from;
-    while i < b.len() {
-        let first = if b[i] == b'+' { i + 1 } else { i };
-        if !b.get(first).is_some_and(u8::is_ascii_digit) {
-            i += 1;
+    std::iter::from_fn(move || {
+        i += count_while(b, i, |c| !class(c));
+        if i >= b.len() {
+            return None;
+        }
+        let start = i;
+        i += count_while(b, i, class);
+        Some((start, i))
+    })
+}
+
+/// Prefixed API keys, and long random-looking base64url.
+fn find_opaque(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    const PREFIXES: [&[u8]; 6] = [
+        b"sk_live_",
+        b"sk_test_",
+        b"pk_live_",
+        b"pk_test_",
+        b"rk_live_",
+        b"rk_test_",
+    ];
+    let b = s.as_bytes();
+    runs(b, from, is_b64url).find_map(|(start, end)| {
+        let run = &b[start..end];
+        let prefixed = PREFIXES
+            .iter()
+            .any(|p| run.len() > p.len() && run.starts_with(p));
+        // All three classes: a UUID-bearing id (`req-550e…`) has no capital.
+        let random = run.len() >= 40
+            && run.iter().any(u8::is_ascii_uppercase)
+            && run.iter().any(u8::is_ascii_lowercase)
+            && run.iter().any(u8::is_ascii_digit);
+        (prefixed || random).then(|| (start, end + count_while(b, end, |c| c == b'='), "[token]"))
+    })
+}
+
+fn find_hex(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    runs(b, from, |c| c.is_ascii_alphanumeric()).find_map(|(start, end)| {
+        (end - start >= 32 && b[start..end].iter().all(u8::is_ascii_hexdigit))
+            .then_some((start, end, "[token]"))
+    })
+}
+
+fn is_ipv4(r: &str) -> bool {
+    let parts: Vec<&str> = r.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            (1..=3).contains(&p.len())
+                && p.bytes().all(|c| c.is_ascii_digit())
+                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
+}
+
+fn is_ipv6(r: &str) -> bool {
+    let compressed = r.contains("::");
+    if r.matches("::").count() > 1 || r.contains(":::") {
+        return false;
+    }
+    // A lone leading or trailing colon is never valid.
+    if r.starts_with(':') != r.starts_with("::") || r.ends_with(':') != r.ends_with("::") {
+        return false;
+    }
+    let parts: Vec<&str> = r.split(':').collect();
+    let (mut groups, mut digit) = (0, false);
+    for (k, part) in parts.iter().enumerate() {
+        if part.is_empty() {
             continue;
         }
-        let mut end = first;
-        let mut digits = 0;
-        loop {
-            let n = count_while(b, end, |c| c.is_ascii_digit());
-            digits += n;
-            end += n;
-            match (b.get(end), b.get(end + 1)) {
-                (Some(b' ' | b'-'), Some(d)) if d.is_ascii_digit() => end += 1,
-                _ => break,
+        if part.contains('.') {
+            if k != parts.len() - 1 || !is_ipv4(part) {
+                return false;
             }
+            groups += 2;
+            digit = true;
+        } else if part.len() <= 4 && part.bytes().all(|c| c.is_ascii_hexdigit()) {
+            groups += 1;
+            digit |= part.bytes().any(|c| c.is_ascii_digit());
+        } else {
+            return false;
         }
-        if (10..=15).contains(&digits) && !joined_before(b, i) && !joined_after(b, end) {
-            return Some((i, end));
+    }
+    // A digit somewhere: `ab::cd` is a Rust path, `fe80::1` an address.
+    digit && if compressed { groups <= 7 } else { groups == 8 }
+}
+
+/// A run with a word character on either side is part of something larger.
+fn bounded(b: &[u8], start: usize, end: usize) -> bool {
+    !(start > 0 && is_word(b[start - 1])) && !b.get(end).copied().is_some_and(is_word)
+}
+
+fn find_ipv6(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    runs(b, from, |c| c.is_ascii_hexdigit() || c == b':' || c == b'.').find_map(|(start, end)| {
+        let mut end = end;
+        // `… 2001:db8::1: refused` and a sentence's full stop.
+        if s[start..end].ends_with('.')
+            || (s[start..end].ends_with(':') && !s[start..end].ends_with("::"))
+        {
+            end -= 1;
         }
-        // The whole run is decided at once: a UUID's tail is not retried alone.
-        i = end;
+        (bounded(b, start, end)
+            && s[start..end].matches(':').count() >= 2
+            && is_ipv6(&s[start..end]))
+        .then_some((start, end, "[ip]"))
+    })
+}
+
+fn find_ipv4(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let b = s.as_bytes();
+    runs(b, from, |c| c.is_ascii_digit() || c == b'.').find_map(|(start, end)| {
+        let end = if b[end - 1] == b'.' { end - 1 } else { end };
+        (bounded(b, start, end) && is_ipv4(&s[start..end])).then_some((start, end, "[ip]"))
+    })
+}
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit()
+        || ('\u{0660}'..='\u{0669}').contains(&c)
+        || ('\u{06F0}'..='\u{06F9}').contains(&c)
+}
+
+fn find_phone(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let rest = s.get(from..)?;
+    let mut chars = rest.char_indices().map(|(i, c)| (from + i, c)).peekable();
+    while let Some((start, c)) = chars.next() {
+        let next_is_digit = s[start + c.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(is_digit);
+        if !(is_digit(c) || (matches!(c, '+' | '(') && next_is_digit)) {
+            continue;
+        }
+        // Consume the run: digit groups joined by separator chunks of one to
+        // three of ` -.()`, each followed by a digit.
+        let mut end = start;
+        let (mut digits, mut groups, mut group) = (0, Vec::new(), 0);
+        let (mut dotted, mut mixed) = (false, false);
+        let mut pos = start;
+        let mut tail = s[start..].chars().peekable();
+        while let Some(&c) = tail.peek() {
+            if is_digit(c) {
+                digits += 1;
+                group += 1;
+                pos += c.len_utf8();
+                end = pos;
+                tail.next();
+                continue;
+            }
+            // A separator chunk, accepted only when a digit follows it.
+            let chunk: String = s[pos..]
+                .chars()
+                .take_while(|c| " -.()+".contains(*c))
+                .take(4)
+                .collect();
+            let digit_after = s[pos + chunk.len()..].chars().next().is_some_and(is_digit);
+            if chunk.is_empty()
+                || chunk.len() > 3
+                || !digit_after
+                || (pos > start && chunk.contains('+'))
+            {
+                break;
+            }
+            if group > 0 {
+                groups.push(group);
+            }
+            group = 0;
+            if chunk.contains('.') {
+                dotted = true;
+                mixed |= chunk != ".";
+            } else if pos > start {
+                mixed = true;
+            }
+            for _ in chunk.chars() {
+                tail.next();
+            }
+            pos += chunk.len();
+        }
+        groups.push(group);
+        // Skip the whole run: a UUID's tail is not retried on its own.
+        while chars.peek().is_some_and(|&(i, _)| i < end.max(start + 1)) {
+            chars.next();
+        }
+        // Dots only as `0801.234.5678`: never a decimal or a date with a time.
+        let dots_ok = !dotted
+            || (!mixed && groups.len() >= 3 && groups.iter().skip(1).all(|g| (2..=4).contains(g)));
+        if end > start
+            && (10..=15).contains(&digits)
+            && dots_ok
+            && !joined_before(s, start)
+            && !joined_after(s, end)
+        {
+            return Some((start, end, "[phone]"));
+        }
     }
     None
 }
 
-/// Is the digit run starting at `start` part of a larger token: glued to a
-/// word, hyphen- or dot-joined to one (a UUID group, a version), or continuing
-/// a number written with `:`, `/` or `,` (a time, a date, a thousands group)?
-fn joined_before(b: &[u8], start: usize) -> bool {
-    let Some(&prev) = start.checked_sub(1).and_then(|p| b.get(p)) else {
+/// Is the run starting at `start` part of a larger token: glued to a word,
+/// hyphen- or dot-joined to one (a UUID group, a version), or continuing a
+/// number written with `:`, `/` or `,` (a time, a date, a thousands group)?
+fn joined_before(s: &str, start: usize) -> bool {
+    let mut back = s[..start].chars().rev();
+    let Some(prev) = back.next() else {
         return false;
     };
-    let before = start.checked_sub(2).and_then(|p| b.get(p)).copied();
-    is_word(prev)
-        || (matches!(prev, b'-' | b'.') && before.is_some_and(is_word))
-        || (matches!(prev, b':' | b'/' | b',') && before.is_some_and(|c| c.is_ascii_digit()))
+    let before = back.next();
+    prev.is_alphanumeric()
+        || prev == '_'
+        || (matches!(prev, '-' | '.') && before.is_some_and(char::is_alphanumeric))
+        || (matches!(prev, ':' | '/' | ',') && before.is_some_and(is_digit))
 }
 
-/// The mirror of [`joined_before`] for the byte after the run.
-fn joined_after(b: &[u8], end: usize) -> bool {
-    let Some(&next) = b.get(end) else {
+/// The mirror of [`joined_before`] for the text after the run.
+fn joined_after(s: &str, end: usize) -> bool {
+    let mut ahead = s[end..].chars();
+    let Some(next) = ahead.next() else {
         return false;
     };
-    let after = b.get(end + 1).copied();
-    is_word(next)
-        || (matches!(next, b'-' | b'.') && after.is_some_and(is_word))
-        || (matches!(next, b':' | b'/' | b',') && after.is_some_and(|c| c.is_ascii_digit()))
+    let after = ahead.next();
+    next.is_alphanumeric()
+        || next == '_'
+        || (matches!(next, '-' | '.') && after.is_some_and(char::is_alphanumeric))
+        || (matches!(next, ':' | '/' | ',') && after.is_some_and(is_digit))
 }
 
 #[cfg(test)]
@@ -237,10 +668,10 @@ mod tests {
             ("<first_last-1@sub.domain.co.uk>", "<[email]>"),
             (
                 "Authorization: Bearer abc.DEF-123_~+/= x",
-                "Authorization: [token] x",
+                "Authorization: [filtered]",
             ),
-            ("bearer\tsk_live_123", "[token]"),
-            (jwt_in_query.as_str(), "token=[token]&x=1"),
+            ("bearer\tsk_live_123", "bearer\t[token]"),
+            (jwt_in_query.as_str(), "token=[filtered]&x=1"),
             (bearer_jwt.as_str(), "[token]"),
             ("call +2348012345678 today", "call [phone] today"),
             ("call 0801 234 5678", "call [phone]"),
@@ -248,6 +679,7 @@ mod tests {
             ("+234 801 234 5678", "[phone]"),
             ("tel:+2348012345678", "tel:[phone]"),
             ("ts=1733740800", "ts=[phone]"),
+            ("ip 192.168.100.200", "ip [ip]"),
             (
                 "Élève ada@example.com — tél 0801 234 5678 ✓ 学生",
                 "Élève [email] — tél [phone] ✓ 学生",
@@ -271,7 +703,6 @@ mod tests {
             "order 123456789",
             "1,500,000,000 naira",
             "version 1.2.3, file archive.tar.gz, host api.example.com",
-            "ip 192.168.100.200",
             "user@localhost",
             "an eye.on.it, a bearer: Bearer",
             "durations 1234567890ns",
@@ -285,6 +716,138 @@ mod tests {
                 matches!(out, Cow::Borrowed(_)),
                 "changed {input:?} into {out:?}"
             );
+        }
+    }
+
+    /// Item 2: URLs, queries and percent-encoded addresses.
+    #[test]
+    fn urls_lose_queries_and_userinfo_and_encoded_emails_are_found() {
+        let cases = [
+            (
+                "GET https://user:pw@api.example.com/reset?token=8f3a9c1e2b7d4f60&email=ada%40x.ng done",
+                "GET https://api.example.com/reset?[query] done",
+            ),
+            (
+                "/reset?token=8f3a9c1e2b7d4f60&email=ada%40x.ng",
+                "/reset?[query]",
+            ),
+            (
+                "see https://x.example/cb#access_token=abc123.",
+                "see https://x.example/cb#[fragment].",
+            ),
+            ("db postgres://app:s3cr3t@db.internal/app", "db postgres://db.internal/app"),
+            ("mail ada%40x.ng now", "mail [email] now"),
+            ("ada%2Btag%40x.ng", "[email]"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+    }
+
+    /// Item 5: the shapes added in the second pass.
+    #[test]
+    fn more_shapes_are_replaced() {
+        let cases = [
+            ("from 203.0.113.7 at", "from [ip] at"),
+            ("peer [2001:db8::8a2e:370:7334]:443", "peer [[ip]]:443"),
+            ("localhost ::1 up", "localhost [ip] up"),
+            ("fe80::1ff:fe23:4567:890a", "[ip]"),
+            (
+                "creds Basic dXNlcjpwYXNzd29yZA== sent",
+                "creds [token] sent",
+            ),
+            ("password=hunter2 user=bob", "password=[filtered] user=bob"),
+            ("Cookie: sid=abc; theme=dark", "Cookie: [filtered]"),
+            (
+                r#"{"api_key": "k-123", "n": 1}"#,
+                r#"{"api_key": "[filtered]", "n": 1}"#,
+            ),
+            ("sid=s3cr3t&x=1", "sid=[filtered]&x=1"),
+            ("client_secret: abc", "client_secret: [filtered]"),
+            ("Authorization: Bearer abc", "Authorization: [filtered]"),
+            (
+                "key 3f786850e387550fdab836ed7e6dc881de23001b end",
+                "key [token] end",
+            ),
+            (
+                "sk_live_51HxAbc123 and pk_test_abc, rk_live_x",
+                "[token] and [token], [token]",
+            ),
+            (
+                "got AbCdEf0123456789AbCdEf0123456789AbCdEf0123xyz",
+                "got [token]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiJ9=.eyJzdWIiOiIxIn0=.c2lnbmF0dXJl==",
+                "[token]",
+            ),
+            ("Bearer abcdefghijklmnop0123", "[token]"),
+            ("o'brien@x.ng", "[email]"),
+            ("tom&jerry+tag@x.ng", "[email]"),
+            ("zoë.ålund@exämple.ng", "[email]"),
+            (r#""ada obi"@x.ng"#, "[email]"),
+            ("ada@例え.テスト", "[email]"),
+            ("write to 'ada@x.ng'", "write to '[email]'"),
+            ("0801.234.5678", "[phone]"),
+            ("(0801) 234 5678", "[phone]"),
+            ("0801  234  5678", "[phone]"),
+            ("+234 (0) 801 234 5678", "[phone]"),
+            ("+44 (0)20 7946 0958", "[phone]"),
+            ("رقم ٠٨٠١٢٣٤٥٦٧٨ هنا", "رقم [phone] هنا"),
+            ("at /Users/ada.obi/src/main.rs:3", "at ~/src/main.rs:3"),
+            ("/home/ada/app", "~/app"),
+            (r"C:\Users\Ada\app.exe", "~/app.exe"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub(input), expected, "input: {input:?}");
+        }
+    }
+
+    /// Item 5: what the new shapes must not touch.
+    #[test]
+    fn more_ordinary_text_survives() {
+        let cases = [
+            "the bearer of bad news",
+            "eyeglasses-store.example.com",
+            "12:30:45",
+            "at 12:30:45.123",
+            "1.2.3",
+            "v2.10.3-beta.1",
+            "core::fmt::Error",
+            "std::f64::consts::PI",
+            "<T as core::ops::Add>::add and Vec::<u8>::new",
+            "colour #ff00aa",
+            "/usr/local/bin/app --port 8080",
+            "/srv/home/shared/x",
+            "src/main.rs:42:7",
+            "2026-12-09T10:15:30+01:00",
+            "req-550e8400-e29b-41d4-a716-446655440000",
+            "took 0.000123456s",
+            "what? x",
+            "10.0.0",
+        ];
+        for input in cases {
+            let out = scrub(input);
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "changed {input:?} into {out:?}"
+            );
+        }
+    }
+
+    /// Item 5: linear time. A megabyte of each adversarial shape.
+    #[test]
+    fn a_megabyte_of_adversarial_text_scrubs_quickly() {
+        let unit = [
+            "a", "a@", "@a", "a.", "1 ", "1-", "+1", "eyJa.", "bearer ", "Basic ", "?a=", "#a=",
+            "a=", "a: ", "://", "1.", "a:", "::", "%40", "(0) ", "٠", "sk_live_", "ab",
+        ];
+        for piece in unit {
+            let input = piece.repeat((1usize << 20) / piece.len());
+            let started = std::time::Instant::now();
+            let _ = scrub(&input);
+            let took = started.elapsed();
+            assert!(took.as_secs() < 2, "{piece:?} x 1 MB took {took:?}");
         }
     }
 }
