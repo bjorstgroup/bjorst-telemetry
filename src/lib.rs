@@ -2,12 +2,18 @@
 //!
 //! A single [`init`] call wires a `tracing_subscriber` registry with:
 //! - an `EnvFilter` (from a caller-supplied directive string),
-//! - a stdout fmt layer ([`LogFormat`] — JSON, compact, or the default),
+//! - a stdout fmt layer ([`LogFormat`] — JSON, compact, or the default) that
+//!   runs [`scrub`] over the message and every event and span field value,
 //! - and, when [`TelemetryConfig::otlp`] is set, a batched OTLP span exporter.
 //!
 //! [`init_with`] takes additional layers, each carrying its own filter. See its
 //! documentation for why the caller's `env_filter` cannot be allowed to reach
 //! them.
+//!
+//! [`init_with_errors`] also starts error reporting to a Sentry-protocol host
+//! when built with the `errors` feature, every event and breadcrumb scrubbed
+//! of personal data first. [`scrub`], [`request_span`] and
+//! [`with_request_scope`] need no feature.
 //!
 //! The crate is intentionally backend-agnostic. Axiom is just an OTLP endpoint
 //! plus two headers, so callers that target Axiom pass the endpoint and headers
@@ -33,11 +39,24 @@
 //! # }
 //! ```
 
+#[cfg(feature = "errors")]
+mod errors;
+mod request;
+mod scrub;
+mod stdout;
+
+pub use request::{request_span, with_request_scope};
+pub use scrub::scrub;
+
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
 use tracing_subscriber::{
-    fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer, Registry,
+    fmt::{self, MakeWriter},
+    layer::SubscriberExt,
+    registry::LookupSpan,
+    util::SubscriberInitExt,
+    EnvFilter, Layer, Registry,
 };
 
 /// An extra layer for [`init_with`], erased so callers can pass a heterogeneous
@@ -87,16 +106,94 @@ pub struct TelemetryConfig {
     pub otlp: Option<OtlpConfig>,
 }
 
+/// Error reporting for [`init_with_errors`]. A plain value, defined with or
+/// without the `errors` feature, so a service builds it the same way either
+/// way. Read `dsn` from `SENTRY_DSN` and `environment` from
+/// `SENTRY_ENVIRONMENT` in the service.
+#[derive(Clone)]
+pub struct ErrorsConfig {
+    /// `https://<key>@<host>/<project>`. `None` or blank: nothing is started,
+    /// nothing is sent, and no panic hook is installed.
+    pub dsn: Option<String>,
+    /// Sent with every event. Blank: the SDK's own default (`SENTRY_ENVIRONMENT`,
+    /// else `production`/`development` by build profile).
+    pub environment: String,
+    /// Sent with every event. `None`: `SENTRY_RELEASE`, if set.
+    pub release: Option<String>,
+    /// Fraction of events kept, clamped to `0.0..=1.0`. Default `1.0`.
+    pub sample_rate: f32,
+    /// Events past this many in one wall-clock minute are dropped until the
+    /// minute rolls over. Panics have a cap of their own, the same number,
+    /// counted apart. Counted before sampling. Breadcrumbs are not counted.
+    /// Default 60; 0 sends nothing.
+    pub max_events_per_minute: u32,
+    /// Field keys, besides the defaults, whose values may appear in a report.
+    ///
+    /// A field logged with `error!`/`warn!`, an `extra`, a tag or a context
+    /// value is sent only when it is a scalar under an allowed key: otherwise
+    /// it becomes `[filtered]`. Strings are scrubbed; numbers must be under ten
+    /// digits; objects and arrays are always filtered; booleans are kept under
+    /// any key. Under the id keys (`request_id`, `tenant_id`, `user_id`,
+    /// `job_id`, `trace_id`, `span_id`) a long hex id is kept, not read as a
+    /// token. The defaults: `request_id, trace_id, span_id, tenant_id, user_id, method,
+    /// path, route, status, status_code, code, kind, error_kind, queue, job,
+    /// job_id, attempt, attempts, count, duration_ms, elapsed_ms, latency_ms,
+    /// target, module, module_path, file, line, version, release,
+    /// environment`. A key naming a credential, a session or an IP address
+    /// stays filtered even when listed here.
+    pub allowed_fields: Vec<String>,
+}
+
+impl Default for ErrorsConfig {
+    fn default() -> Self {
+        Self {
+            dsn: None,
+            environment: String::new(),
+            release: None,
+            sample_rate: 1.0,
+            max_events_per_minute: 60,
+            allowed_fields: Vec::new(),
+        }
+    }
+}
+
+/// The DSN carries the project key, so `Debug` says only whether one is set.
+impl std::fmt::Debug for ErrorsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErrorsConfig")
+            .field("dsn", &self.dsn.as_ref().map(|_| "[set]"))
+            .field("environment", &self.environment)
+            .field("release", &self.release)
+            .field("sample_rate", &self.sample_rate)
+            .field("max_events_per_minute", &self.max_events_per_minute)
+            .field("allowed_fields", &self.allowed_fields)
+            .finish()
+    }
+}
+
+impl ErrorsConfig {
+    /// The DSN, unless absent or blank.
+    fn dsn(&self) -> Option<&str> {
+        self.dsn.as_deref().map(str::trim).filter(|d| !d.is_empty())
+    }
+}
+
 /// Flushes the OTLP exporter on drop so the final span batch is not lost when
-/// the process exits. Holding it for the lifetime of the program is enough;
-/// when `otlp` was `None` the drop is a no-op.
+/// the process exits, and, when error reporting started, waits up to two
+/// seconds for queued events to send. Holding it for the lifetime of the
+/// program is enough; with neither configured the drop is a no-op.
 #[must_use = "dropping the guard immediately shuts telemetry down"]
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
+    #[cfg(feature = "errors")]
+    client: Option<sentry::ClientInitGuard>,
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
+        // Closes the client, bounded by its 2-second shutdown timeout.
+        #[cfg(feature = "errors")]
+        drop(self.client.take());
         // Since opentelemetry 0.28 the provider is shut down by its owner, not
         // through the global: this flushes the last batch and stops the
         // exporter's thread.
@@ -129,11 +226,37 @@ fn resolve_filter(directive: &str) -> EnvFilter {
 fn stdout_subscriber(
     cfg: &TelemetryConfig,
     extra: Vec<BoxedLayer>,
-) -> impl tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync {
+) -> impl tracing::Subscriber + for<'a> LookupSpan<'a> + Send + Sync {
+    stdout_subscriber_to(cfg, extra, std::io::stdout)
+}
+
+/// [`stdout_subscriber`], writing to `writer`: a test reads back the lines.
+fn stdout_subscriber_to<W>(
+    cfg: &TelemetryConfig,
+    extra: Vec<BoxedLayer>,
+    writer: W,
+) -> impl tracing::Subscriber + for<'a> LookupSpan<'a> + Send + Sync
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    // Every message and field value, on events and spans, is scrubbed as it
+    // is recorded (`stdout.rs`), whatever the format: stdout is shipped on.
     let fmt_layer = match cfg.log_format {
-        LogFormat::Json => fmt::layer().json().boxed(),
-        LogFormat::Compact => fmt::layer().compact().with_target(false).boxed(),
-        LogFormat::Default => fmt::layer().boxed(),
+        LogFormat::Json => fmt::layer()
+            .fmt_fields(stdout::ScrubbedJsonFields)
+            .event_format(stdout::ScrubbedJson)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Compact => fmt::layer()
+            .compact()
+            .with_target(false)
+            .fmt_fields(stdout::ScrubbedFields)
+            .with_writer(writer)
+            .boxed(),
+        LogFormat::Default => fmt::layer()
+            .fmt_fields(stdout::ScrubbedFields)
+            .with_writer(writer)
+            .boxed(),
     }
     .with_filter(resolve_filter(&cfg.env_filter));
 
@@ -196,11 +319,64 @@ pub fn init(cfg: TelemetryConfig) -> TelemetryGuard {
 /// filter on fmt (and on OTLP) admits and discards exactly what the global one
 /// did.
 pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard {
+    init_with_errors(cfg, ErrorsConfig::default(), extra)
+}
+
+/// [`init_with`], plus error reporting per `errors`.
+///
+/// Built with the `errors` feature and given a DSN, it starts a Sentry-protocol
+/// client before the subscriber: panics are captured, `error!` becomes a
+/// scrubbed event, `warn!` inside [`with_request_scope`] a breadcrumb. Without
+/// a DSN it is exactly [`init_with`]. Built without the feature, a DSN only
+/// earns one warning in the log.
+///
+/// Panics, like [`init`], if a global subscriber is already set — and does so
+/// before starting a client, so a second call leaves the first one bound.
+pub fn init_with_errors(
+    cfg: TelemetryConfig,
+    errors: ErrorsConfig,
+    extra: Vec<BoxedLayer>,
+) -> TelemetryGuard {
+    // Started before the subscriber so the first event already has a client,
+    // but never when the subscriber cannot be installed: `init` panics then.
+    #[cfg(feature = "errors")]
+    let (client, invalid_dsn) = if tracing::dispatcher::has_been_set() {
+        (None, false)
+    } else {
+        match errors::start(&errors) {
+            errors::Started::On(client) => (Some(client), false),
+            errors::Started::Off => (None, false),
+            errors::Started::InvalidDsn => (None, true),
+        }
+    };
+    #[cfg(feature = "errors")]
+    let reporting = client.is_some();
+    let guard = |provider| {
+        // Logged once a subscriber exists; the DSN itself holds a key.
+        #[cfg(feature = "errors")]
+        if invalid_dsn {
+            tracing::error!("the error-reporting DSN does not parse; error reporting disabled");
+        }
+        #[cfg(not(feature = "errors"))]
+        if errors.dsn().is_some() {
+            tracing::warn!("built without the `errors` feature; errors are not reported");
+        }
+        TelemetryGuard {
+            provider,
+            #[cfg(feature = "errors")]
+            client,
+        }
+    };
+
     let base = stdout_subscriber(&cfg, extra);
+    #[cfg(feature = "errors")]
+    let base = base
+        .with(reporting.then(errors::breadcrumb_layer))
+        .with(reporting.then(errors::error_layer));
 
     let Some(otlp) = cfg.otlp else {
         base.init();
-        return TelemetryGuard { provider: None };
+        return guard(None);
     };
 
     let mut builder = opentelemetry_otlp::SpanExporter::builder()
@@ -218,7 +394,7 @@ pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard
             // exporter cannot be constructed.
             base.init();
             tracing::error!(error = %err, "OTLP exporter build failed; span export disabled");
-            return TelemetryGuard { provider: None };
+            return guard(None);
         }
     };
 
@@ -241,9 +417,7 @@ pub fn init_with(cfg: TelemetryConfig, extra: Vec<BoxedLayer>) -> TelemetryGuard
 
     base.with(otel_layer).init();
 
-    TelemetryGuard {
-        provider: Some(provider),
-    }
+    guard(Some(provider))
 }
 
 #[cfg(test)]
@@ -425,5 +599,203 @@ mod tests {
         };
         assert!(cfg.otlp.is_none());
         assert_eq!(cfg.log_format, LogFormat::Compact);
+    }
+
+    /// What the stdout tests plant. Each value is one a log line must not
+    /// carry; [`LEAKS`] holds the part of each that would give it away.
+    const EMAIL: &str = "ada.obi@example.com";
+    const PHONE: &str = "+2348012345678";
+    const PG_DETAIL: &str = "Key (email)=(a@b.c) already exists.";
+    const URL: &str = "https://ada:hunter2@api.example.com/reset?token=8f3a9c1e2b7d&next=x";
+    const BEARER: &str = "Bearer abcdEFGH1234ijklMNOP5678";
+    const LEAKS: [&str; 6] = [
+        "ada.obi",
+        "8012345678",
+        "a@b.c",
+        "hunter2",
+        "8f3a9c1e2b7d",
+        "abcdEFGH1234ijklMNOP5678",
+    ];
+    /// Ids are how support finds a record: they must survive.
+    const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const TRICKY: &str = "quote \" brace } newline \n tab \t backslash \\ end";
+
+    fn planted() -> String {
+        format!("mail {EMAIL} call {PHONE} detail {PG_DETAIL} url {URL} auth {BEARER}")
+    }
+
+    /// Read through `Debug` only.
+    #[derive(Debug)]
+    struct Contact {
+        #[allow(dead_code)]
+        email: String,
+    }
+
+    /// An error whose message and source both carry planted text.
+    #[derive(Debug)]
+    struct Failure(std::io::Error);
+
+    impl std::fmt::Display for Failure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "insert failed for {EMAIL}")
+        }
+    }
+
+    impl std::error::Error for Failure {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One error event, written by the real stdout layer into a buffer, with
+    /// the planted text in the message, a `%` field, a `?` field, an error
+    /// chain, a span field set at creation and one recorded later.
+    fn capture(log_format: LogFormat) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buf);
+        let cfg = TelemetryConfig {
+            log_format,
+            ..cfg_at("info")
+        };
+        let subscriber = stdout_subscriber_to(&cfg, Vec::new(), move || Sink(Arc::clone(&sink)));
+        tracing::subscriber::with_default(subscriber, || {
+            let plant = planted();
+            let failure = Failure(std::io::Error::other(PG_DETAIL));
+            let span = tracing::info_span!(
+                "request",
+                tenant_id = %ID,
+                who = %plant,
+                later = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            span.record("later", plant.as_str());
+            tracing::error!(
+                record_id = %ID,
+                count = 42u64,
+                ok = true,
+                display = %plant,
+                debug = ?Contact { email: plant.clone() },
+                hand = %scrub(&plant),
+                tricky = TRICKY,
+                error = &failure as &(dyn std::error::Error + 'static),
+                "failed for {plant}"
+            );
+        });
+        let bytes = std::mem::take(&mut *buf.lock().expect("sink"));
+        String::from_utf8(bytes).expect("utf-8 output")
+    }
+
+    fn assert_no_leaks(out: &str) {
+        for leak in LEAKS {
+            assert!(!out.contains(leak), "{leak:?} reached stdout:\n{out}");
+        }
+    }
+
+    /// Text formats colour field names; the assertions read the plain text.
+    fn strip_ansi(text: &str) -> String {
+        let mut plain = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('\x1b') {
+            plain.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = rest.find('m').map_or("", |end| &rest[end + 1..]);
+        }
+        plain.push_str(rest);
+        plain
+    }
+
+    fn json_line(out: &str) -> serde_json::Value {
+        serde_json::from_str(out.trim_end()).expect("the line is JSON")
+    }
+
+    #[test]
+    fn json_stdout_carries_no_planted_value() {
+        assert_no_leaks(&capture(LogFormat::Json));
+    }
+
+    /// A value holding quotes, braces and a newline cannot break the line.
+    #[test]
+    fn json_stdout_is_one_valid_object_per_event() {
+        let out = capture(LogFormat::Json);
+        assert_eq!(out.lines().count(), 1, "one event, one line:\n{out}");
+        let line = json_line(&out);
+        assert_eq!(line["fields"]["tricky"], TRICKY, "{out}");
+        assert_eq!(line["level"], "ERROR");
+    }
+
+    #[test]
+    fn json_stdout_keeps_ids_numbers_and_booleans() {
+        let out = capture(LogFormat::Json);
+        let line = json_line(&out);
+        assert_eq!(line["fields"]["count"], serde_json::json!(42), "{out}");
+        assert_eq!(line["fields"]["ok"], serde_json::json!(true), "{out}");
+        assert_eq!(line["fields"]["record_id"], ID, "{out}");
+        assert_eq!(line["span"]["tenant_id"], ID, "{out}");
+        assert_eq!(line["span"]["name"], "request", "{out}");
+        assert_eq!(line["spans"][0]["tenant_id"], ID, "{out}");
+    }
+
+    /// The scrubber ran over each value; the value did not just go missing.
+    #[test]
+    fn json_stdout_shows_placeholders_where_values_were() {
+        let line = json_line(&capture(LogFormat::Json));
+        let scrubbed = scrub(&planted()).into_owned();
+        assert!(scrubbed.contains("[email]") && scrubbed.contains("[filtered]"));
+        assert_eq!(line["fields"]["message"], format!("failed for {scrubbed}"));
+        assert_eq!(line["fields"]["display"], scrubbed);
+        assert_eq!(line["span"]["who"], scrubbed);
+        assert_eq!(line["span"]["later"], scrubbed);
+        assert!(line["fields"]["debug"]
+            .as_str()
+            .is_some_and(|debug| debug.contains("[email]")));
+        assert_eq!(line["fields"]["error"], "insert failed for [email]");
+    }
+
+    /// A call site that scrubs by hand is written exactly as it scrubbed.
+    #[test]
+    fn json_stdout_leaves_a_hand_scrubbed_value_as_it_was() {
+        let line = json_line(&capture(LogFormat::Json));
+        assert_eq!(line["fields"]["hand"], scrub(&planted()).into_owned());
+    }
+
+    #[test]
+    fn text_stdout_carries_no_planted_value() {
+        for format in [LogFormat::Compact, LogFormat::Default] {
+            let out = strip_ansi(&capture(format));
+            assert_no_leaks(&out);
+            assert!(out.contains("failed for mail [email]"), "{out}");
+            assert!(out.contains(ID), "the id was lost: {out}");
+            assert!(out.contains("count=42"), "{out}");
+            assert!(out.contains("ok=true"), "{out}");
+            // The error's source chain is still written, scrubbed.
+            assert!(out.contains("error.sources="), "{out}");
+        }
+    }
+
+    /// Item 7: with error reporting on, an `info` env filter still leaves
+    /// `debug!`/`trace!` statically disabled.
+    #[cfg(feature = "errors")]
+    #[test]
+    fn error_reporting_keeps_the_static_max_level() {
+        let subscriber = stdout_subscriber(&cfg_at("info"), Vec::new())
+            .with(Some(errors::breadcrumb_layer()))
+            .with(Some(errors::error_layer()));
+        assert_eq!(
+            tracing::Subscriber::max_level_hint(&subscriber),
+            Some(LevelFilter::INFO)
+        );
     }
 }
