@@ -17,7 +17,7 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// so the layer behind this mints one; a kept id is rewritten in lower case.
 /// The id is written into every log line and every error report: a caller
 /// must not choose that text.
-pub async fn drop_foreign_request_id(mut request: Request, next: Next) -> Response {
+async fn drop_foreign_request_id(mut request: Request, next: Next) -> Response {
     let kept = request
         .headers()
         .get(REQUEST_ID_HEADER)

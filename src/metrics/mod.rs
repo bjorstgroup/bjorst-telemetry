@@ -21,7 +21,7 @@ mod sql;
 
 pub use cache::{record_cache_hit, record_cache_miss, register_cache_metrics, MissLoad};
 pub use http::{metrics_route, track_http, InvalidAllowEntry, MetricsAllowEntry};
-pub use request_id::{drop_foreign_request_id, request_id_layers, REQUEST_ID_HEADER};
+pub use request_id::{request_id_layers, REQUEST_ID_HEADER};
 pub use sql::SqlxMetricsLayer;
 
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};

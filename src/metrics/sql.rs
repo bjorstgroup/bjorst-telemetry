@@ -38,12 +38,13 @@ const OPERATIONS: &[&str] = &["select", "insert", "update", "delete", "with"];
 
 /// Records `db_query_duration_seconds` from the events sqlx already emits.
 ///
-/// Attach the filter from [`SqlxMetricsLayer::filter`] before boxing it; see
-/// the module documentation for why it cannot rely on the process filter.
+/// Install it through [`SqlxMetricsLayer::boxed_layer`], which attaches its
+/// own filter; see the module documentation for why it cannot rely on the
+/// process filter.
 pub struct SqlxMetricsLayer;
 
 impl SqlxMetricsLayer {
-    /// The filter this layer must be installed with: `sqlx::query` at `DEBUG`,
+    /// The filter [`boxed_layer`](Self::boxed_layer) installs it with: `sqlx::query` at `DEBUG`,
     /// and nothing else.
     ///
     /// `DEBUG` rather than `TRACE` deliberately. It is the most verbose level
@@ -52,7 +53,7 @@ impl SqlxMetricsLayer {
     /// beyond what is needed raises the global max-level hint for the whole
     /// process.
     #[must_use]
-    pub fn filter() -> Targets {
+    pub(crate) fn filter() -> Targets {
         Targets::new().with_target(SQLX_QUERY_TARGET, tracing::Level::DEBUG)
     }
 
@@ -261,6 +262,34 @@ mod tests {
         );
     }
 
+    /// The filter alone admits sqlx's statement events at `DEBUG` and `WARN`
+    /// and nothing else; the in-layer target check below is the second guard.
+    #[test]
+    fn the_filter_admits_only_sqlx_query_at_debug() {
+        use tracing::Level;
+        let filter = SqlxMetricsLayer::filter();
+        let enabled = |target: &str, level: Level| filter.would_enable(target, &level);
+        assert!(enabled("sqlx::query", Level::DEBUG));
+        assert!(enabled("sqlx::query", Level::WARN));
+        assert!(!enabled("sqlx::query", Level::TRACE));
+        assert!(!enabled("hyper::client", Level::DEBUG));
+    }
+
+    /// With no filter at all, a layer attached wrongly still records nothing
+    /// for another target: the in-layer check.
+    #[test]
+    fn an_unfiltered_layer_ignores_other_targets() {
+        let recorder = crate::metrics::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let subscriber = tracing_subscriber::registry().with(SqlxMetricsLayer);
+        ::metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "hyper::client", elapsed_secs = 9.0_f64, "connected");
+            });
+        });
+        assert!(!handle.render().contains("db_query_duration_seconds"));
+    }
+
     /// An event on another target must not be measured. The filter should stop
     /// it, and the target check inside `on_event` is the second line.
     #[test]
@@ -286,6 +315,25 @@ mod tests {
         assert!(
             !rendered.contains("db_query_duration_seconds"),
             "an untimed event was recorded:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn db_buckets_are_the_documented_list() {
+        let rendered = render_with_layer(|| {
+            tracing::debug!(target: "sqlx::query", summary = "SELECT 1", elapsed_secs = 0.001_f64, "done");
+        });
+        let bounds: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("db_query_duration_seconds_bucket"))
+            .filter_map(|l| l.split(r#"le=""#).nth(1)?.split('"').next())
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25",
+                "0.5", "1", "2.5", "5", "+Inf"
+            ]
         );
     }
 }

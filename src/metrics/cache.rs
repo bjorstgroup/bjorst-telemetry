@@ -28,9 +28,8 @@ const OUTCOME_FAILED: &str = "failed";
 /// Records one lookup against `cache`, hit or miss.
 ///
 /// Private, and the two doors below are what call sites use. The reason is the
-/// miss half: a miss that is counted without its fill being timed is the state
-/// this module was in for a whole milestone, and a `bool` parameter is an
-/// invitation to write that line and stop. [`record_cache_miss`] hands back a
+/// miss half: a `bool` parameter is an invitation to count a miss without
+/// timing its fill. [`record_cache_miss`] hands back a
 /// running clock the caller has to do something with; there is no way to spell
 /// "a miss happened" that does not also start measuring what it cost.
 fn record_cache_lookup(cache: &'static str, hit: bool) {
@@ -75,8 +74,7 @@ pub fn record_cache_miss(cache: &'static str) -> MissLoad {
 /// a provider refuses a token, a payload will not serialise. Every one of those
 /// leaves through a `?` or an early `return`, and every one of them cost the
 /// caller the time it took to find out. A timer read at the end of the success
-/// path measures only the fills that worked, which is the same flattering half
-/// `auth_verify_total` used to count.
+/// path measures only the fills that worked, a flattering half.
 ///
 /// # Why the outcome is a label and not a filter
 ///
@@ -196,5 +194,22 @@ mod tests {
                 assert!(rendered.contains(&line), "missing {line}:\n{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn miss_load_buckets_are_the_documented_list() {
+        let rendered = render(|| record_cache_miss("a").stored());
+        let bounds: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("cache_miss_load_seconds_bucket"))
+            .filter_map(|l| l.split(r#"le=""#).nth(1)?.split('"').next())
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                "0.0001", "0.00025", "0.0005", "0.00075", "0.001", "0.0015", "0.0025", "0.005",
+                "0.01", "0.025", "0.05", "0.1", "0.25", "1", "+Inf"
+            ]
+        );
     }
 }

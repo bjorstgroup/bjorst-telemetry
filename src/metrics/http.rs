@@ -20,8 +20,12 @@ use metrics_exporter_prometheus::PrometheusHandle;
 
 /// Records `http_request_duration_seconds` with `method`, `path` and `status`
 /// (`2xx`..`5xx`, else `other`). `path` is the matched route's template, or
-/// the raw path when nothing matched. Mount with `route_layer`, so
-/// `MatchedPath` exists: `.route_layer(from_fn(track_http))`.
+/// `<unmatched>`: a raw path carries ids and names and is never a label.
+/// `method` is one of the nine standard methods, else `OTHER`.
+///
+/// `route_layer` is the intended mounting, so `MatchedPath` exists:
+/// `.route_layer(from_fn(track_http))`. Mounted with `.layer`, every request
+/// is `<unmatched>`.
 pub async fn track_http(
     method: Method,
     matched_path: Option<MatchedPath>,
@@ -31,9 +35,20 @@ pub async fn track_http(
     let start = Instant::now();
     let path = matched_path
         .as_ref()
-        .map(|p| p.as_str())
-        .unwrap_or_else(|| req.uri().path())
+        .map_or("<unmatched>", |p| p.as_str())
         .to_owned();
+    let method = match method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str().to_owned(),
+        _ => "OTHER".to_owned(),
+    };
 
     let response = next.run(req).await;
 
@@ -48,7 +63,7 @@ pub async fn track_http(
 
     ::metrics::histogram!(
         "http_request_duration_seconds",
-        "method" => method.to_string(),
+        "method" => method,
         "path" => path,
         "status" => status_class,
     )
@@ -298,6 +313,71 @@ mod tests {
         assert!(
             rendered.contains(r#"http_request_duration_seconds_bucket{method="GET",path="/students/{id}",status="4xx",le="0.005"}"#),
             "no bucket series:\n{rendered}"
+        );
+    }
+
+    async fn render_after(app: Router, method: &str, uri: &str) -> String {
+        let recorder = prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        app.oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        handle.render()
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_path_is_labelled_unmatched_and_never_recorded_raw() {
+        let app: Router = Router::new()
+            .route("/s/{id}", get(|| async { "ok" }))
+            .layer(from_fn(track_http));
+        let rendered = render_after(app, "GET", "/nope/ada@example.com").await;
+        assert!(
+            rendered.contains(r#"path="<unmatched>""#),
+            "got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("ada@example.com"),
+            "raw path leaked:\n{rendered}"
+        );
+        assert!(!rendered.contains("/nope"), "raw path leaked:\n{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_non_standard_method_is_labelled_other() {
+        let app: Router = Router::new()
+            .route("/s/{id}", axum::routing::any(|| async { "ok" }))
+            .route_layer(from_fn(track_http));
+        let rendered = render_after(app.clone(), "FOOBAR", "/s/1").await;
+        assert!(rendered.contains(r#"method="OTHER""#), "got:\n{rendered}");
+        assert!(!rendered.contains("FOOBAR"), "got:\n{rendered}");
+        let rendered = render_after(app, "DELETE", "/s/1").await;
+        assert!(rendered.contains(r#"method="DELETE""#), "got:\n{rendered}");
+    }
+
+    #[tokio::test]
+    async fn http_buckets_are_the_documented_list() {
+        let app: Router = Router::new()
+            .route("/s", get(|| async { "ok" }))
+            .route_layer(from_fn(track_http));
+        let rendered = render_after(app, "GET", "/s").await;
+        let bounds: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("http_request_duration_seconds_bucket"))
+            .filter_map(|l| l.split(r#"le=""#).nth(1)?.split('"').next())
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+                "+Inf"
+            ]
         );
     }
 }
