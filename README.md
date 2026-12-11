@@ -54,6 +54,30 @@ address in a message, a number logged as a number (a phone number as `u64`
 is written as is), and anything under 32 hex or 40 base64url characters that
 no key, scheme or URL marks as a secret.
 
+## Metrics plumbing (feature `metrics`)
+
+```toml
+bjorst-telemetry = { version = "0.4", features = ["metrics"] }
+```
+
+Off by default. Everything is under `bjorst_telemetry::metrics`. The caller
+installs the Prometheus recorder (it owns the process-global) and mounts the
+pieces; nothing here knows a tenant, a route table or an app state.
+
+| Item | What it does |
+|---|---|
+| `prometheus_builder()` | `PrometheusBuilder` with this crate's histogram buckets set (without them histograms render as summaries and `histogram_quantile` finds nothing). Chain `set_buckets_for_metric` for your own histograms, then `install_recorder()`. |
+| `request_id_layers(router)` | Every request leaves with an `x-request-id`: the caller's if it is a hyphenated non-nil UUID (rewritten in lower case), else a fresh v4; echoed on the response. Layers added to `router` before the call run after it and see the id. `REQUEST_ID_HEADER` is exported. |
+| `track_http` | `route_layer(from_fn(track_http))` records `http_request_duration_seconds{method,path,status}`; `path` is the matched route template, else `<unmatched>` (a raw path is never a label), `method` is one of the nine standard methods else `OTHER` (so a caller cannot mint series; Gakuin's own copy recorded any method string, a deliberate difference), `status` is `2xx`..`5xx` or `other`. `route_layer` is the intended mounting; with `.layer` every path is `<unmatched>`. |
+| `metrics_route(allowlist, handle)` | `GET /metrics`. 403 unless the peer address is on the allowlist and the request carries none of `x-forwarded-for`, `x-forwarded-host`, `x-real-ip`, `forwarded` (a proxy's public callers all share its private address). An empty allowlist admits nobody. Needs `into_make_service_with_connect_info::<SocketAddr>()`. |
+| `MetricsAllowEntry::parse_list("127.0.0.1,172.18.0.0/16")` | Allowlist entries: an address means itself, a CIDR block means its range; v4 never matches v6. A malformed entry is an `InvalidAllowEntry` error, never skipped. |
+| `SqlxMetricsLayer::boxed_layer()` | For `init_with`: `db_query_duration_seconds{operation}` and `db_slow_queries_total{operation}` from sqlx's own timing events (`operation` is the verb, else `other`). |
+| `record_cache_hit(cache)`, `record_cache_miss(cache)`, `register_cache_metrics(names)` | `cache_lookups_total{cache,result}` and `cache_miss_load_seconds{cache,outcome}`. A miss returns a `MissLoad` timer that records when dropped; call `.stored()` on it when the fill stored a value. Register your cache names once after installing the recorder so every series exists at zero. |
+
+Metric names, labels and buckets are a contract with dashboards and alert
+rules. Not in the crate: gauges that read the caller's own pools and caches
+(`cache_entries`, `db_pool_*`), job metrics, and the names of the caller's caches.
+
 ## Error reporting (feature `errors`)
 
 ```toml
