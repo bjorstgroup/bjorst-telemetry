@@ -10,6 +10,10 @@
 //! documentation for why the caller's `env_filter` cannot be allowed to reach
 //! them.
 //!
+//! With the `metrics` feature, [`metrics`] holds the Prometheus plumbing an
+//! axum service shares: request id, HTTP and SQL timing, the `/metrics` route
+//! and cache counters.
+//!
 //! [`init_with_errors`] also starts error reporting to a Sentry-protocol host
 //! when built with the `errors` feature, every event and breadcrumb scrubbed
 //! of personal data first. [`scrub`], [`request_span`] and
@@ -41,6 +45,8 @@
 
 #[cfg(feature = "errors")]
 mod errors;
+#[cfg(feature = "metrics")]
+pub mod metrics;
 mod request;
 mod scrub;
 mod stdout;
